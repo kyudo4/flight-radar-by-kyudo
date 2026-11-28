@@ -181,8 +181,13 @@ def parse(html, origin=None, destination=None, return_date=None):
             segments = flight[2]
             airlines = [str(value) for value in (flight[1] or []) if value]
             price = row[1][0][1]
-            if not segments or price in (None, ""):
+            if not segments:
                 unreadable_cards += 1
+                continue
+            if price in (None, ""):
+                # Google also lists itineraries with no available fare.
+                # Those are not damaged priced cards and must not invalidate
+                # the other, fully readable offers in the same response.
                 continue
             outbound_segments, return_segments, return_verified = _split_round_trip(
                 segments, origin, destination, return_date

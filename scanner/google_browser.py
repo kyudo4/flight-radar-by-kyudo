@@ -191,6 +191,7 @@ def _wait_for_cards(page, timeout_ms=25000):
         "couldn't find any flights", "could not find any flights",
         "no results returned",
     )
+    labels = []
     while time.monotonic() < deadline:
         labels = _card_labels(page)
         if labels:
@@ -419,29 +420,26 @@ def _outbound_candidates(cards, maximum=3):
     return selected
 
 
-def _verify_one_way_cards(page, url, cards, maximum=3):
-    """Verify a small set of one-way cards through an exact itinerary link.
+def _one_way_cards(url, cards):
+    """Keep every priced rendered card without reloading the same search.
 
-    Re-open only the most useful cards. An exact booking URL is useful when
-    Google exposes one, but the rendered Google card itself is sufficient for
-    an alert, so a generic Google URL is retained as a fallback.
+    One-way alerts require the rendered fare, not a checkout URL. Reloading
+    three times just to look for optional booking links wasted most of the
+    scan budget and also discarded all but three available itineraries.
     """
     verified = []
-    for card in _outbound_candidates(cards, maximum=maximum):
-        _load_cards(page, url)
-        clicked = _click_card(page, card.get("_label", ""))
-        exact_link = _selected_itinerary_link(page, url) if clicked else ""
+    for card in cards:
         item = dict(card)
         item.pop("_label", None)
         item.update({
             "round_trip_verified": True,
-            "purchase_link_verified": bool(exact_link),
+            "purchase_link_verified": False,
             "outbound_duration_h": card["duration_h"],
             "outbound_stops": card["stops"],
             "return_duration_h": None,
             "return_stops": None,
             "return_departure": "",
-            "link": exact_link or url,
+            "link": url,
         })
         verified.append(item)
     return verified
@@ -452,7 +450,7 @@ def fetch_rendered(url, return_date=None):
     page = _page()
     outbound_cards = _load_cards(page, url)
     if not return_date:
-        verified = _verify_one_way_cards(page, url, outbound_cards)
+        verified = _one_way_cards(url, outbound_cards)
         if not verified:
             raise BrowserParseError("Nie udało się potwierdzić linku rezerwacji dla lotu w jedną stronę")
         return verified

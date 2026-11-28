@@ -14,6 +14,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
   pages: write
   id-token: write
 
@@ -60,5 +61,34 @@ jobs:
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: site
+      - name: Wait for uploaded Pages artifact metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import json, os, time, urllib.request, urllib.error
+          url = (os.environ['GITHUB_API_URL'] + '/repos/' + os.environ['GITHUB_REPOSITORY']
+                 + '/actions/runs/' + os.environ['GITHUB_RUN_ID'] + '/artifacts')
+          for attempt in range(12):
+              request = urllib.request.Request(url, headers={
+                  'Authorization': 'Bearer ' + os.environ['GH_TOKEN'],
+                  'Accept': 'application/vnd.github+json',
+              })
+              try:
+                  with urllib.request.urlopen(request, timeout=15) as response:
+                      artifacts = json.load(response).get('artifacts', [])
+                  if any(a.get('name') == 'github-pages' and not a.get('expired') for a in artifacts):
+                      print('Pages artifact metadata is available')
+                      break
+              except urllib.error.HTTPError as exc:
+                  if exc.code < 500 and exc.code != 429:
+                      raise
+              except urllib.error.URLError:
+                  pass
+              if attempt < 11:
+                  time.sleep(5)
+          else:
+              raise RuntimeError('Uploaded Pages artifact is not visible in the GitHub API')
+          PY
       - id: deployment
         uses: actions/deploy-pages@cd2ce8fcbc39b97be8ca5fce6e763baed58fa128 # v5.0.0

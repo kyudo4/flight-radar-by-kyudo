@@ -194,6 +194,25 @@ class FlightRadarRegressionTests(unittest.TestCase):
 
         self.assertIn("niepełny zestaw ofert", str(context.exception))
 
+    def test_unavailable_price_does_not_discard_priced_google_offers(self):
+        segment = [None, None, "Etihad", "WAW", "Warsaw", "Manila", "MNL", None,
+                   [1], None, [18], 150, [], 1, "", [], 3, "A350", None, 0,
+                   [2027, 1, 5], [2027, 1, 6]]
+        rows = [[["economy", ["Etihad"], [segment]], [[0, price]]]
+                for price in (1450, None)]
+        html = '<script class="ds:1">AF_initDataCallback({data:' + json.dumps([None, None, None, [rows]]) + ',x:1})</script>'
+        self.assertEqual([flight["price_pln"] for flight in google_parser.parse(html)], [1450])
+
+    def test_one_way_rendered_results_keep_all_fares_without_reloads(self):
+        cards = [{"airline_name": "Airline", "price_pln": price, "duration_h": 12,
+                  "stops": 1, "_label": str(price)} for price in range(1400, 1410)]
+        with patch.object(google_browser, "_page", return_value=object()), \
+             patch.object(google_browser, "_load_cards", return_value=cards) as load:
+            flights = google_browser.fetch_rendered("https://www.google.com/travel/flights")
+        load.assert_called_once()
+        self.assertEqual([flight["price_pln"] for flight in flights], list(range(1400, 1410)))
+        self.assertTrue(all(not flight["purchase_link_verified"] for flight in flights))
+
     def test_google_parser_treats_null_hour_as_midnight(self):
         segment = [None, None, "Philippine Airlines", "BKK", "Bangkok", "Manila", "MNL", None,
                    [19, 30], None, [None, 5], 150, [], 1, "", [], 3, "A321", None, 0,
