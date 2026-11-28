@@ -202,6 +202,8 @@ class FlightRadarRegressionTests(unittest.TestCase):
                 for price in (1450, None)]
         html = '<script class="ds:1">AF_initDataCallback({data:' + json.dumps([None, None, None, [rows]]) + ',x:1})</script>'
         self.assertEqual([flight["price_pln"] for flight in google_parser.parse(html)], [1450])
+        expanded_callback = html.replace(",x:1}", ',sideChannel:{answer:[1,2]},x:1,extra:"rollout"}')
+        self.assertEqual([flight["price_pln"] for flight in google_parser.parse(expanded_callback)], [1450])
 
     def test_one_way_rendered_results_keep_all_fares_without_reloads(self):
         cards = [{"airline_name": "Airline", "price_pln": price, "duration_h": 12,

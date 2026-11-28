@@ -166,8 +166,11 @@ def _find_groups(payload):
 def parse(html, origin=None, destination=None, return_date=None):
     script = _script_text(html)
     try:
-        data = script.split("data:", 1)[1].rsplit(",", 1)[0]
-        payload = json.loads(data)
+        data = script.split("data:", 1)[1].lstrip()
+        # Decode the data value itself. Google appends multiple callback
+        # fields now, so cutting at the last comma leaves trailing JS and
+        # raises "Extra data" even when the flight payload is valid JSON.
+        payload, _ = json.JSONDecoder().raw_decode(data)
     except (IndexError, TypeError, ValueError, json.JSONDecodeError) as exc:
         raise GoogleParseError("Nie można odczytać danych lotów Google") from exc
 
