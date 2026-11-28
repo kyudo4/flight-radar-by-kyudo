@@ -79,6 +79,12 @@ Do działania skanera potrzebny jest Python 3.11. Lekki odczyt Google działa pr
 `fast-flights`, a przy przeniesieniu danych do JavaScript automatycznie uruchamiany
 jest jeden współdzielony, headless Chrome (Playwright). Awaryjny odczyt ma osobny
 limit i nigdy nie zapętla zapytań po CAPTCHA.
+Na GitHub Actions ustawiono `GOOGLE_RENDERED_FIRST=true`: odczyt rozpoczyna się
+od renderowanej strony, ponieważ lekki odczyt okresowo otrzymuje tam niepełne
+dane Google. Poza tym trybem lekki kolektor pozostaje dostępny. Loty w jedną
+stronę wykorzystują jedną listę kart bez przeładowywania jej dla opcjonalnych
+linków zakupowych. Wejście `source_probe` sprawdza jedno rzeczywiste wyszukiwanie
+bez zapisu w bazie ani wysyłania powiadomień.
 Wyniki i ustawienia nie są zapisywane w repozytorium.
 
 ## Zachowanie ofert

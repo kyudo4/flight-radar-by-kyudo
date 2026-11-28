@@ -2157,6 +2157,16 @@ class FlightRadarRegressionTests(unittest.TestCase):
         label = "From 8498 Polish złotys. 1 stop flight with flydubai. Leaves Warsaw at 8:30 PM and arrives at Colombo at 4:20 PM. Total duration 15 hr 20 min. Select flight"
         self.assertEqual(google_browser.parse_card_label(label)["price_pln"], 8498)
 
+    def test_rendered_first_skips_the_unreliable_lightweight_request(self):
+        flight = {"airline_name": "Finnair", "price_pln": 2500, "duration_h": 15, "stops": 1}
+        with patch.dict(gflights.os.environ, {"GOOGLE_RENDERED_FIRST": "true"}), \
+             patch.object(gflights, "_fetch_server") as lightweight, \
+             patch.object(google_browser, "fetch_rendered", return_value=[flight]):
+            _, flights = gflights.fetch_gf("WAW", "CMB", "2027-01-30", "business")
+        lightweight.assert_not_called()
+        self.assertEqual(flights[0]["price_pln"], 2500)
+        self.assertFalse(flights[0]["purchase_link_verified"])
+
     def test_only_explicitly_unpriced_cards_are_a_valid_empty_result(self):
         page = type("Page", (), {"wait_for_timeout": lambda self, ms: None})()
         with patch.object(google_browser, "_card_labels", return_value=["Total price is unavailable. Select flight"]), \
