@@ -2153,6 +2153,14 @@ class FlightRadarRegressionTests(unittest.TestCase):
         label = "From 8498 Polish złotys. 1 stop flight with flydubai. Leaves Warsaw at 8:30 PM and arrives at Colombo at 4:20 PM. Total duration 15 hr 20 min. Select flight"
         self.assertEqual(google_browser.parse_card_label(label)["price_pln"], 8498)
 
+    def test_only_explicitly_unpriced_cards_are_a_valid_empty_result(self):
+        page = type("Page", (), {"wait_for_timeout": lambda self, ms: None})()
+        with patch.object(google_browser, "_card_labels", return_value=["Total price is unavailable. Select flight"]), \
+             patch.object(google_browser, "_visible_body_text", return_value="Search results"), \
+             patch.object(google_browser.time, "monotonic", side_effect=[0, 0, 26]):
+            with self.assertRaises(google_browser.BrowserNoFlightsError):
+                google_browser._wait_for_cards(page)
+
     def test_google_waits_for_skeleton_cards_to_receive_their_price(self):
         label = "From 8498 Polish zlotys. 1 stop flight with flydubai. Leaves Warsaw at 8:30 PM and arrives at Colombo at 4:20 PM. Total duration 15 hr 20 min. Select flight"
         page = type("Page", (), {"wait_for_timeout": lambda self, ms: None})()

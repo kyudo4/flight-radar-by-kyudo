@@ -211,6 +211,8 @@ def _wait_for_cards(page, timeout_ms=25000):
             raise BrowserNoFlightsError("Google nie znalazł lotów")
         page.wait_for_timeout(500)
     if labels:
+        if all("total price is unavailable" in label.lower() for label in labels):
+            raise BrowserNoFlightsError("Google pokazuje wyłącznie połączenia bez dostępnej ceny")
         raise BrowserParseError("Niepełne karty Google po oczekiwaniu: %s" % labels[0][:320])
     return []
 
