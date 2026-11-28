@@ -2126,9 +2126,20 @@ class FlightRadarRegressionTests(unittest.TestCase):
         self.assertIn("diagnose_only:", workflow)
         self.assertIn("if: ${{ inputs.diagnose_only == true }}", workflow)
         self.assertIn("python scanner/diagnose_state.py", workflow)
-        self.assertIn("if: ${{ inputs.diagnose_only != true }}", workflow)
+        self.assertIn("if: ${{ inputs.diagnose_only != true && inputs.source_probe != true }}", workflow)
         self.assertIn("monitor_scan_items", diagnostics)
         self.assertIn("flight_offers(route,origin,destination", diagnostics)
+
+    def test_google_card_accepts_accented_currency(self):
+        label = "From 8498 Polish złotys. 1 stop flight with flydubai. Leaves Warsaw at 8:30 PM and arrives at Colombo at 4:20 PM. Total duration 15 hr 20 min. Select flight"
+        self.assertEqual(google_browser.parse_card_label(label)["price_pln"], 8498)
+
+    def test_google_waits_for_skeleton_cards_to_receive_their_price(self):
+        label = "From 8498 Polish zlotys. 1 stop flight with flydubai. Leaves Warsaw at 8:30 PM and arrives at Colombo at 4:20 PM. Total duration 15 hr 20 min. Select flight"
+        page = type("Page", (), {"wait_for_timeout": lambda self, ms: None})()
+        with patch.object(google_browser, "_card_labels", side_effect=[["Select flight"], [label]]), \
+             patch.object(google_browser, "_visible_body_text", return_value="Loading results"):
+            self.assertEqual(google_browser._wait_for_cards(page), [label])
 
     def test_manila_search_prefers_mnl_and_repairs_the_affected_monitor(self):
         app = (ROOT / "site/app.js").read_text()

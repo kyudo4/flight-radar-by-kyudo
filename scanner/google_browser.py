@@ -54,7 +54,7 @@ def parse_card_label(label):
     """
     text = " ".join(str(label or "").split())
     price_match = re.search(
-        r"(?:From\s+)?([0-9][0-9 ,.\u00a0]*)\s+(?:Polish\s+zlotys?|PLN|zł)(?:\b|$)",
+        r"(?:From\s+)?([0-9][0-9 ,.\u00a0]*)\s+(?:Polish\s+z[lł][oó]tys?|PLN|zł)(?:\b|$)",
         text,
         re.I,
     )
@@ -194,7 +194,14 @@ def _wait_for_cards(page, timeout_ms=25000):
     while time.monotonic() < deadline:
         labels = _card_labels(page)
         if labels:
-            return labels
+            # Google exposes clickable skeletons before filling in prices.
+            # Reloading immediately repeats the same incomplete render.
+            for label in labels:
+                try:
+                    parse_card_label(label)
+                except BrowserParseError:
+                    continue
+                return labels
         body = _visible_body_text(page)
         if "no results returned" in body and any(marker in body for marker in (
                 "oops, something went wrong", "something went wrong", "reload")):
@@ -202,6 +209,8 @@ def _wait_for_cards(page, timeout_ms=25000):
         if any(marker in body for marker in no_flight_markers):
             raise BrowserNoFlightsError("Google nie znalazł lotów")
         page.wait_for_timeout(500)
+    if labels:
+        raise BrowserParseError("Niepełne karty Google po oczekiwaniu: %s" % labels[0][:320])
     return []
 
 

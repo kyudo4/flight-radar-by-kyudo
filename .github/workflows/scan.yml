@@ -8,6 +8,11 @@ on:
     - cron: "47 * * * *"
   workflow_dispatch:
     inputs:
+      source_probe:
+        description: "Sprawdź odczyt jednej strony Google bez zapisu ofert i wysyłania alertów"
+        required: false
+        type: boolean
+        default: false
       reserved_run_id:
         description: "Zarezerwowany identyfikator przebiegu administratora"
         required: false
@@ -60,8 +65,11 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
         run: python scanner/diagnose_state.py
+      - name: Verify live Google source
+        if: ${{ inputs.source_probe == true }}
+        run: python scripts/diagnose_google_source.py
       - name: Run shared scan
-        if: ${{ inputs.diagnose_only != true }}
+        if: ${{ inputs.diagnose_only != true && inputs.source_probe != true }}
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
