@@ -489,8 +489,10 @@ class FlightRadarRegressionTests(unittest.TestCase):
                 return type("Empty", (), {"count": lambda self: 0})()
             def wait_for_timeout(self, _): pass
 
-        with self.assertRaises(google_browser.BrowserParseError):
-            google_browser._load_cards(ErrorShellPage(), "https://google.test")
+        with patch.object(google_browser, "_wait_for_cards", side_effect=google_browser.BrowserTransientEmptyError("Oops")) as wait:
+            with self.assertRaises(google_browser.BrowserParseError):
+                google_browser._load_cards(ErrorShellPage(), "https://google.test")
+        self.assertEqual(wait.call_count, 3)
 
     def test_browser_capacity_is_not_misreported_as_a_parse_error(self):
         class Page:
@@ -2168,6 +2170,9 @@ class FlightRadarRegressionTests(unittest.TestCase):
         page = type("Page", (), {"wait_for_timeout": lambda self, ms: None})()
         with patch.object(google_browser, "_card_labels", side_effect=[["Select flight"], [label]]), \
              patch.object(google_browser, "_visible_body_text", return_value="Loading results"):
+            self.assertEqual(google_browser._wait_for_cards(page), [label])
+        with patch.object(google_browser, "_card_labels", side_effect=[[], [label]]), \
+             patch.object(google_browser, "_visible_body_text", return_value="No results returned. Oops, something went wrong. Reload"):
             self.assertEqual(google_browser._wait_for_cards(page), [label])
 
     def test_manila_search_prefers_mnl_and_repairs_the_affected_monitor(self):

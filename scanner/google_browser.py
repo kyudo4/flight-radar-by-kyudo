@@ -114,6 +114,7 @@ def _card_labels(page):
         '[aria-label*="Total duration"][aria-label*="PLN"]',
     )
     labels = []
+    transient_error = False
     seen = set()
 
     def add(locator):
@@ -204,12 +205,13 @@ def _wait_for_cards(page, timeout_ms=25000):
                     continue
                 return labels
         body = _visible_body_text(page)
-        if "no results returned" in body and any(marker in body for marker in (
-                "oops, something went wrong", "something went wrong", "reload")):
-            raise BrowserTransientEmptyError("Google zwrócił niekompletny ekran wyników")
-        if any(marker in body for marker in no_flight_markers):
+        transient_error = "no results returned" in body and any(marker in body for marker in (
+                "oops, something went wrong", "something went wrong", "reload"))
+        if not transient_error and any(marker in body for marker in no_flight_markers):
             raise BrowserNoFlightsError("Google nie znalazł lotów")
         page.wait_for_timeout(500)
+    if transient_error:
+        raise BrowserTransientEmptyError("Google zwrócił niekompletny ekran wyników")
     if labels:
         if all("total price is unavailable" in label.lower() for label in labels):
             raise BrowserNoFlightsError("Google pokazuje wyłącznie połączenia bez dostępnej ceny")
@@ -349,11 +351,8 @@ def _load_cards(page, url, returning=False):
             _consume_query_slot()
             page.goto(url, wait_until="domcontentloaded", timeout=45000)
             _dismiss_consent(page)
-            heading = "Returning flights" if returning else "Search results"
-            try:
-                page.get_by_role("heading", name=heading, exact=True).wait_for(timeout=25000)
-            except Exception:
-                pass
+            # Wait for the actual cards below; headings also appear on
+            # incomplete/error shells and can otherwise waste another 25 s.
             cards = []
             seen = set()
             labels = _wait_for_cards(page)
