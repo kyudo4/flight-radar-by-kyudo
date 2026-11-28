@@ -67,8 +67,8 @@ def build_url(origin, dest, date, seat="business", return_date=None):
     filt = create_filter(
         flight_data=legs, trip=trip, seat=seat, passengers=Passengers(adults=1))
     q = urllib.parse.urlencode({
-        "tfs": filt.as_b64().decode(), "hl": "en",
-        "curr": "PLN", "tfu": "EgQIABABIgA"})
+        "tfs": filt.as_b64().decode(), "hl": "en", "gl": "PL",
+        "curr": "PLN"})
     return "https://www.google.com/travel/flights?" + q
 
 
