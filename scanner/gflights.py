@@ -165,35 +165,38 @@ def _fetch_server(origin, dest, date, seat="business", return_date=None, timeout
 def fetch_gf(origin, dest, date, seat="business", return_date=None, timeout=35):
     """Return live offers, falling back to one reusable rendered Chrome page."""
     url = build_url(origin, dest, date, seat, return_date=return_date)
+    if os.environ.get("GOOGLE_RENDERED_FIRST", "false").lower() == "true":
+        return _fetch_rendered(url, return_date)
     try:
         return _fetch_server(origin, dest, date, seat, return_date, timeout)
     except (BlockedError, SourceParseError) as lightweight_error:
         if os.environ.get("GOOGLE_BROWSER_FALLBACK", "true").lower() == "false":
             raise
-        try:
-            rendered = google_browser.fetch_rendered(url, return_date=return_date)
-        except google_browser.BrowserCapacityError as exc:
-            raise SourceCapacityError(str(exc)) from exc
-        except google_browser.BrowserBlockedError as exc:
-            raise BlockedError(str(exc)) from exc
-        except google_browser.BrowserNoFlightsError:
-            return None, []
-        except google_browser.BrowserParseError as exc:
-            raise SourceParseError(
-                "%s; odczyt renderowany: %s" % (str(lightweight_error), str(exc))
-            ) from exc
-        flights = []
-        for flight in rendered:
-            normalized = dict(flight)
-            normalized["airline"] = airline_code(normalized.get("airline_name", ""))
-            normalized["link"] = normalized.get("link") or url
-            # Never infer payment verification from a generic Google search
-            # URL. Rendered results must explicitly carry the flag.
-            normalized["purchase_link_verified"] = bool(normalized.get("purchase_link_verified", False))
-            flights.append(normalized)
-        if not flights:
-            raise SourceParseError("Awaryjny Chrome nie zwrócił ofert")
-        return None, flights
+        return _fetch_rendered(url, return_date, lightweight_error)
+
+
+def _fetch_rendered(url, return_date, lightweight_error="Odczyt renderowany Google"):
+    """Read one rendered search without a preceding server request."""
+    try:
+        rendered = google_browser.fetch_rendered(url, return_date=return_date)
+    except google_browser.BrowserCapacityError as exc:
+        raise SourceCapacityError(str(exc)) from exc
+    except google_browser.BrowserBlockedError as exc:
+        raise BlockedError(str(exc)) from exc
+    except google_browser.BrowserNoFlightsError:
+        return None, []
+    except google_browser.BrowserParseError as exc:
+        raise SourceParseError("%s; odczyt renderowany: %s" % (str(lightweight_error), str(exc))) from exc
+    flights = []
+    for flight in rendered:
+        normalized = dict(flight)
+        normalized["airline"] = airline_code(normalized.get("airline_name", ""))
+        normalized["link"] = normalized.get("link") or url
+        normalized["purchase_link_verified"] = bool(normalized.get("purchase_link_verified", False))
+        flights.append(normalized)
+    if not flights:
+        raise SourceParseError("Awaryjny Chrome nie zwrócił ofert")
+    return None, flights
 
 
 def verify_purchase_links(origin, dest, date, seat="business", return_date=None):
