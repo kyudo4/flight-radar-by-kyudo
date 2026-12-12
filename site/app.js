@@ -794,8 +794,13 @@
     document.querySelectorAll("[data-action='toggle-user']").forEach(btn => btn.onclick = async () => { const next = btn.dataset.status === "active" ? "suspended" : "active"; const result = await client.rpc("set_profile_status", { target_id: btn.dataset.user, next_status: next }); if (result.error || result.data !== true) alert(result.error?.message || "Nie zmieniono statusu."); else await loadAdmin(); });
     document.querySelectorAll("[data-action='delete-user']").forEach(btn => btn.onclick = async () => { if (!confirm("Usunąć konto, jego monitory i alerty? Tego nie można cofnąć.")) return; const result = await client.rpc("admin_delete_profile", { target_id: btn.dataset.user }); if (result.error || result.data !== true) alert(result.error?.message || "Nie usunięto konta."); else await loadAdmin(); });
     $("inviteButton").onclick = createInvite;
-    $("scanDueButton").onclick = () => requestImmediateScan(false);
-    $("scanErrorsButton").onclick = () => requestImmediateScan(false,true);
+    // Older versions of admin-scan ignore failed_only and force a full scan.
+    // Enable selective controls only after the Edge deployment is verified.
+    const selective = cfg.selectiveScans === true;
+    $("scanDueButton").disabled = $("scanErrorsButton").disabled = !selective;
+    show("scanUpgrade",!selective);
+    $("scanDueButton").onclick = () => selective && requestImmediateScan(false);
+    $("scanErrorsButton").onclick = () => selective && requestImmediateScan(false,true);
     $("scanFullButton").onclick = () => requestImmediateScan(true);
     await loadScanStatus();
     const health = await client.rpc("radar_admin");
@@ -812,9 +817,9 @@
     const src = stats.sources || {}, timer=stats.timer || {};
     const sourceLabel = {ok:"działa",error:"błąd",blocked:"blokada",partial:"częściowo",idle:"brak zapytań"};
     const feeds = Object.entries(src.rss||{}).map(([name,ok])=>esc(name)+": "+(ok?"OK":"błąd")).join(" · ");
-    const late = !timer.tick || Date.now()-Date.parse(timer.tick)>25*60000;
+    const late = !timer.tick || timer.waiting || Date.now()-Date.parse(timer.tick)>25*60000;
     $("adminHealth").innerHTML=`<section class="health-panel"><h3>Stan systemu</h3>
-      <p class="${late?"scan-health-warning":""}">Zegar Supabase: ${late?"brak świeżego sygnału":dateTimeFmt(timer.tick)}</p>
+      <p class="${late?"scan-health-warning":""}">Zegar Supabase: ${timer.waiting?"brak potwierdzenia z serwera":late?"brak świeżego sygnału":dateTimeFmt(timer.tick)}</p>
       <p>Google Flights: ${sourceLabel[src.google]||"brak danych"} · ${dateTimeFmt(src.at)}<br>
       Rainbow: ${Date.now()-Date.parse(stats.charters)>43200000?"nieaktualne · ":""}${dateTimeFmt(stats.charters)}<br>RSS: ${feeds||"brak danych"}</p>
       <p>Szacowany czas pozostałej pracy: ${eta}</p><h3>Monitory · ostatnie 24 h</h3>
