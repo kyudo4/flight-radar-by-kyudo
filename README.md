@@ -21,7 +21,26 @@ jej stanu, tokenów Telegrama ani historii alertów.
   z podpisanego `id_token`, a funkcja `supabase/functions/telegram-auth` weryfikuje
   go po stronie serwera i dopiero wtedy tworzy sesję Supabase.
 
+### Panel radaru
+
+Kalendarz cen obejmuje aktywny monitor i aktualne oferty przed filtrowaniem widoku.
+Porównanie innych dat dotyczy tej samej pary lotnisk, klasy i typu podróży.
+Ulubione są przypisane do konta i dopasowania, nie zmieniają oceny ani reguł Telegrama.
+Nie są archiwum: po usunięciu dopasowania nie zostaje też jego zakładka.
+Widok instalowany z menu przeglądarki wymaga internetu. Nie przechowuje offline prywatnych cen.
+
+Zapasowy harmonogram Supabase sprawdza co 15 minut, czy istnieje zaległa praca.
+Po 95 minutach bez skanu zleca ograniczone wznowienie przez radar-clock i GitHub Actions.
+Po blokadzie Google zachowuje 6 godzin przerwy. Zegar nie zastępuje samych maszyn GitHub.
+Wymaga wdrożenia funkcji, pg_cron, pg_net i skonfigurowanego GITHUB_ACTIONS_TOKEN.
+Skrypt migracji z INSTALL_RADAR_TIMER=true instaluje jedno nazwane zadanie.
+W razie potrzeby można je zatrzymać przez Supabase Cron (flight-radar-heartbeat).
+
 ### Publiczne czartery i dalszy lot
+
+Przy podróży w jedną stronę do Polski można połączyć lokalny dolot (do 12 godzin)
+z czarterem przez wybrany port przesiadkowy. Obowiązuje jedna suma za oba bilety,
+4–24 godziny zapasu i limit czasu całej podróży. Taka przesiadka nie jest gwarantowana.
 
 Zakładka **Czartery** oddziela inspiracje („od”, za osobę w obie strony) od konkretnych
 biletów w jedną stronę. Niezależny skan cztery razy na dobę czyta publiczny katalog Rainbow

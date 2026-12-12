@@ -57,6 +57,12 @@ jobs:
           with open("site/config.js", "w") as f:
               f.write("window.ASIA_RADAR_CONFIG = " + json.dumps(values) + ";\n")
           PY
+      - name: Render home-screen icons
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y librsvg2-bin
+          rsvg-convert -w 192 -h 192 site/radar.svg -o site/icon-192.png
+          rsvg-convert -w 512 -h 512 site/radar.svg -o site/icon-512.png
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:

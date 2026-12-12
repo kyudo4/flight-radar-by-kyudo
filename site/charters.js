@@ -24,6 +24,18 @@ window.FlightCharters = (() => {
   function card(row, airport) {
     const leg = row.leg, onward = row.onward;
     const box = el("article", null, "charter-card"), actions = el("div", null, "charter-actions");
+    if (row.kind === "feeder") {
+      const first=row.feeder;
+      box.append(el("small","Dolot i czarter do Polski · dwa osobne bilety"),
+        el("h3",airport(first.origin)+" → "+airport(first.destination)+" → "+airport(leg.destination)),
+        el("strong",pln(row.price)+" łącznie za osobę · "+duration(row.minutes)),
+        el("p","Dolot: "+localTime(first.depart_at)+" · "+first.airline+" · "+pln(first.price)),
+        el("p","Samodzielna przesiadka: "+duration(row.wait_minutes)),
+        el("p","Czarter: "+localTime(leg.depart_at)+" · "+leg.airline+" · "+pln(leg.price)),
+        el("p",inboundNote,"field-help"));
+      actions.append(link("Sprawdź dolot ↗",first.link,"www.google.com"),link("Sprawdź czarter ↗",leg.link,"r.pl"));
+      box.append(actions); return box;
+    }
     if (row.kind === "round_trip") {
       const back = row.return_leg;
       box.append(el("small", "Tam i z powrotem · dwa osobne bilety"),
@@ -120,7 +132,7 @@ window.FlightCharters = (() => {
         $("charterToPL").onclick = () => { toPL = true; filterCatalog(); };
         filterCatalog();
         if (mine.error) throw mine.error;
-        const data = mine.data, items = (data?.items || []).filter(x => freshFlight(x.leg));
+        const data = mine.data, items = (data?.items || []).filter(x => freshFlight(x.feeder || x.leg));
         let note = !id ? "Możesz przejrzeć kierunki Rainbow poniżej." : !data
           ? "Nie ma jeszcze świeżego odczytu dla tych ustawień."
           : `Sprawdzono: ${new Date(data.checked_at).toLocaleString("pl-PL")}. ${data.partial ? "Sprawdzono część tras. " : ""}${items.length ? "" : "Nie znaleziono propozycji w sprawdzonych trasach. "}`;

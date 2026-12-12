@@ -395,6 +395,9 @@ def fetch_due_scan_items(active_ids, now):
         "select": "*",
         "order": "next_scan_at.asc,created_at.asc,id.asc",
     }
+    if os.getenv("FAILED_ONLY") == "true":
+        base_params.pop("or")
+        base_params["last_report->>failed"] = "eq.1"
     # Pobieramy kolejkę stronami, żeby duża liczba monitorów nie obcinała
     # późniejszych użytkowników na stałym limicie jednego zapytania REST.
     # Supabase/PostgREST commonly caps a single response at 1000 rows even if
@@ -1589,7 +1592,7 @@ def run_reserved_scan(remaining=None):
             error = "Kolejka monitora %s: %s" % (monitor["id"], str(exc)[:160])
             sync_errors.append(error)
             log("Nie udało się odświeżyć kolejki monitora: %s" % error)
-    if FORCE_SCAN:
+    if FORCE_SCAN and os.getenv("FAILED_ONLY") != "true":
         force_due_scan_items(active, now)
         log("Ręczny start: wymuszono sprawdzenie kolejki aktywnych monitorów")
 
@@ -1601,6 +1604,8 @@ def run_reserved_scan(remaining=None):
     for item in all_due_items:
         item["user_id"] = active_by_id[item["monitor_id"]]["user_id"]
     limits = adaptive_query_limits()
+    if os.getenv("WATCHDOG") == "true":
+        limits = {"standard":min(400,limits["standard"]), "first":min(30,limits["first"])}
     if remaining is not None:
         limits = {k:min(v,remaining[k]) for k,v in limits.items()}
     due_items = select_scan_items(all_due_items, max_standard=limits["standard"], max_first=limits["first"])
@@ -1724,7 +1729,18 @@ def run_reserved_scan(remaining=None):
                             )
                             # The rendered fallback can correct an initially rejected duration.
                             reason = "matched" if added else rejection(flight, monitor["filters"])
-                            reports[monitor["id"]][reason] += 1
+                            report = reports[monitor["id"]]
+                            report[reason] += 1
+                            price = flight.get("price_pln")
+                            if reason in {"budget","duration","stops"} and price and price > 0:
+                                # A suggestion should require relaxing only ONE criterion.
+                                trial = dict(monitor["filters"])
+                                if reason == "duration":
+                                    trial["max_duration_h"] = None
+                                if reason == "stops":
+                                    trial.update(max_stops=None, direct_only=False)
+                                if quality(flight,trial) and price < report.get("near",float("inf")):
+                                    report.update(near=price,reason=reason)
                             offers_count += added; sent_count += sent
                         except Exception as exc:
                             task_errors.append("%s-%s-%s/%s: %s" % (task["origin"], task["dest"], task["date"], monitor["id"], str(exc)[:120]))
@@ -1759,7 +1775,7 @@ def run_reserved_scan(remaining=None):
         # RSS nie zużywa limitu zapytań Google, ale przechodzi ten sam filtr
         # dat, klasy, trasy i osobnych reguł Telegrama.
         rss_active = [m for m in active if trip_type(m.get("filters") or {}) == "one_way"]
-        rss_candidates = rss.candidates(rss_active)
+        rss_candidates = rss.candidates([] if os.getenv("FAILED_ONLY") == "true" else rss_active)
         for source_name, source_state in rss.FEED_STATUS.items():
             if not source_state.get("ok"):
                 task_errors.append("RSS-%s: źródło niedostępne: %s" % (source_name, source_state.get("error") or "nieznany błąd"))
@@ -1834,6 +1850,10 @@ def run_reserved_scan(remaining=None):
             "deferred_count": deferred_count,
             "coverage_percent": coverage_percent,
             "offer_count": offers_count,
+            "sources": {"google": "blocked" if blocked else "error" if source_unavailable else
+                        "partial" if failed_google_tasks or source_capacity_reached else "ok" if successful_google_tasks else "idle",
+                        "rss": {name:bool(value.get("ok")) for name,value in rss.FEED_STATUS.items()},
+                        "at":datetime.now(timezone.utc).isoformat()},
             "status": final_status,
             "blocked": blocked,
             "error": " | ".join(task_errors)[:500] or None,

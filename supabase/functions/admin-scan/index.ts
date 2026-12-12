@@ -78,7 +78,8 @@ Deno.serve(async (request) => {
         ref: 'main',
         inputs: {
           ...(reservedRun ? { reserved_run_id: reservedRun } : {}),
-          force_scan: 'true',
+          force_scan: fullQueueScan ? 'true' : 'false',
+          failed_only: !fullQueueScan && requestBody.failed_only === true ? 'true' : 'false',
           ...(fullQueueScan ? { full_queue_scan: 'true' } : {})
         }
       })

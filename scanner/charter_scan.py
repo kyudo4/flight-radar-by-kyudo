@@ -162,6 +162,67 @@ def connection(leg, dest, day, fl, f):
         return None
 
 
+def feeder_plan(f, boards, now):
+    """Local scheduled flight to the charter's foreign departure airport."""
+    if f.get("trip_type") == "round_trip" or f.get("direct_only") or f.get("max_stops")==0:
+        return
+    for dest in rainbow.POLISH_AIRPORTS.intersection(f["destinations"]):
+        for leg in boards.get(dest, []):
+            hub = leg["origin"]
+            if hub not in HUBS or leg["destination"] != dest or excluded(f,leg["code"],leg["airline"]):
+                continue
+            start = datetime.fromisoformat(leg["depart_at"]).astimezone(timezone.utc)
+            if start <= now+MIN_TRANSFER or leg["price"] >= f["budget_pln"]:
+                continue
+            for origin in sorted(HUBS[hub][1].intersection(f["origins"])):
+                zone = rainbow.airport_zones().get(origin)
+                if not zone:
+                    continue
+                # Bound local feeders to 12 hours. Include overnight connections.
+                a = max(now,start-MAX_TRANSFER-timedelta(hours=12)).astimezone(ZoneInfo(zone)).date()
+                b = (start-MIN_TRANSFER).astimezone(ZoneInfo(zone)).date()
+                while a<=b:
+                    if f["from"] <= a.isoformat() <= f["to"]:
+                        yield leg,(origin,hub,a.isoformat())
+                    a += timedelta(days=1)
+
+
+def feeder_connection(f, leg, key, fl, now):
+    origin, hub, day = key
+    if not fl.get("rendered_card") or not isinstance(fl.get("departure"),str):
+        return None
+    stamp = fl["departure"].partition(" → ")[0]
+    m = re.fullmatch(r"(\d{1,2})(?::(\d{2}))?\s*([AP]M) on (?:\w+, )?([A-Za-z]+ \d{1,2})(?:, (\d{4}))?",stamp,re.I)
+    if not m or f.get("direct_only") or hub!=leg["origin"]:
+        return None
+    try:
+        wall = datetime.strptime(f"{m[4]} {m[5] or day[:4]} {m[1]}:{m[2] or '00'} {m[3]}","%B %d %Y %I:%M %p")
+        zone = ZoneInfo(rainbow.airport_zones()[origin])
+        instants = tuple(rainbow.local_instants(wall,zone))
+        if wall.date().isoformat()!=day or len(instants)!=1 or instants[0]<=now:
+            return None
+        minutes = round(float(fl["duration_h"])*60)
+        if not 0<minutes<=720 or not rainbow._money(fl["price_pln"]) or type(fl["stops"]) is not int or fl["stops"]<0:
+            return None
+        start = datetime.fromisoformat(leg["depart_at"]).astimezone(timezone.utc)
+        wait = start - instants[0] - timedelta(minutes=minutes)
+        if not MIN_TRANSFER<=wait<=MAX_TRANSFER:
+            return None
+        total = minutes + int(wait.total_seconds()/60) + flight_limit_minutes(leg)
+        price = leg["price"]+fl["price_pln"]
+        if (price>f["budget_pln"] or (f.get("max_duration_h") and total>60*f["max_duration_h"])
+                or (f.get("max_stops") is not None and 1+fl["stops"]>f["max_stops"])
+                or excluded(f,fl.get("airline",""),fl["airline_name"])):
+            return None
+        return {"kind":"feeder","leg":leg,"price":price,"wait_minutes":int(wait.total_seconds()/60),
+                "minutes":total,"changes":1+fl["stops"],"feeder":{
+                    "origin":origin,"destination":hub,"depart_at":instants[0].astimezone(zone).isoformat(),
+                    "airline":fl["airline_name"],"price":fl["price_pln"],"minutes":minutes,
+                    "link":gflights.build_url(origin,hub,day,seat="economy")}}
+    except (TypeError,KeyError,ValueError,OverflowError):
+        return None
+
+
 def round_trip_results(f, boards, now):
     returns = {}
     for code in set(f["origins"]) & boards.keys():
@@ -186,6 +247,12 @@ def build_results(f, boards, onward, now):
     if f.get("trip_type") == "round_trip":
         return round_trip_results(f, boards, now)
     matches, leads = {}, {}
+    for leg, query in feeder_plan(f,boards,now):
+        key = ("feeder",query[0],leg["depart_at"],leg["number"],leg["destination"])
+        for fl in onward.get(query,[]):
+            result = feeder_connection(f,leg,query,fl,now)
+            if result and (key not in matches or result["price"]<matches[key]["price"]):
+                matches[key]=result
     for leg, dest in first_legs(f, boards, now):
         key = (leg["origin"], leg["depart_at"], leg["number"], leg["destination"], dest)
         if not dest:
@@ -273,6 +340,8 @@ def run(catalog_only=False):
     combos = {m["id"]: {(leg["destination"], dest, day) for leg, dest in first_legs(m["filters"], boards, now)
                         if dest for day in onward_days(leg)} for m in active}
     onward = {}
+    for m in active:
+        combos[m["id"]].update(key for _,key in feeder_plan(m["filters"],boards,now))
     to_check = rotated((k for keys in combos.values() for k in keys), MAX_ONWARD, slot)
     if to_check and radar.api("GET","scan_runs",params={"status":"eq.blocked","select":"id","limit":"1",
             "finished_at":"gt."+(now-timedelta(hours=6)).isoformat()}):

@@ -16,7 +16,7 @@ create table public.profiles (
   status text not null default 'active'
 );
 create function public.is_active_user(user_id uuid) returns boolean language sql stable as $$
-  select exists (select 1 from public.profiles where id = user_id and status = 'active')
+  select exists (select 1 from public.profiles where id = user_id and status = 'active' and user_id=auth.uid())
 $$;
 
 create table public.invites (
@@ -131,6 +131,11 @@ create table public.telegram_outbox(id uuid primary key default gen_random_uuid(
   available_at timestamptz default now(), status text default 'pending', updated_at timestamptz default now(),
   created_at timestamptz default now(), last_error text);
 \ir ../supabase/migrations/20261212000300_radar_reliability.sql
+alter table public.monitors add column name text default 'Test', add column created_at timestamptz default now(), add column expires_at date, add column next_scan_at timestamptz;
+alter table public.scan_runs add column status text, add column finished_at timestamptz;
+alter table public.telegram_outbox add column sent_at timestamptz;
+create function public.is_admin() returns boolean language sql stable as $$ select exists(select from public.profiles where id=auth.uid() and role='admin') $$;
+\ir ../supabase/migrations/20261212000400_radar_dashboard.sql
 
 insert into public.profiles(id) values ('00000000-0000-0000-0000-000000000001');
 insert into public.monitors(id, user_id, filters) values (
@@ -224,9 +229,21 @@ begin
  insert into public.flight_offers(id,route,origin,destination,travel_date,cabin,price_pln)
  values (f,'WAW → AGA','WAW','AGA',current_date+10,'ECONOMY',1200);
  insert into public.user_matches(id,user_id,monitor_id,offer_id) values(x,u,m,f);
+ if not public.radar_bookmark(x,true) then raise exception 'bookmark'; end if;
+ if not exists(select from public.radar_offers(p_saved=>true,p_monitor=>m,p_day=>current_date+10) where bookmarked)
+ or exists(select from public.radar_offers(p_monitor=>gen_random_uuid())) then raise exception 'filtered paging'; end if;
+ if not exists(select from public.radar_overview() where cheapest=1200 and offers=1) then raise exception 'overview'; end if;
+ if public.consume_radar_tick(gen_random_uuid()) is not null then raise exception 'invalid timer'; end if;
+ update radar_private.timer set ticket=u,tick=now();
+ if public.consume_radar_tick(u) is distinct from 'scan' or public.consume_radar_tick(u) is not null then raise exception 'timer replay'; end if;
+ update public.profiles set role='admin' where id=u;
+ if public.radar_admin()->'rows' is null then raise exception 'admin'; end if;
+ update public.profiles set role='user' where id=u;
  insert into public.telegram_outbox(user_id,monitor_id,match_id,chat_id,generation,price_pln)
  values(u,m,x,'test',0,1200),(u,m,x,'test',1,1200),(u,m,x,'test',0,900);
- if (select count(*) from public.claim_telegram_outbox())<>1 then raise exception 'invalid delivery gate'; end if;
+ execute 'create or replace function auth.uid() returns uuid language sql stable as $uid$ select null::uuid $uid$';
+ if (select count(*) from public.claim_telegram_outbox())<>1 then raise exception 'invalid service delivery gate'; end if;
+ execute format('create or replace function auth.uid() returns uuid language sql stable as $uid$ select %L::uuid $uid$',u);
  if (select count(*) from public.telegram_outbox where dedupe_key like 'obsolete:%')<>2
  then raise exception 'obsolete notices still block fresh alerts'; end if;
  update public.flight_offers set last_seen_at=now()-interval '25 hours' where id=f;

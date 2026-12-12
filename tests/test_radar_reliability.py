@@ -12,6 +12,13 @@ import radar_notices as notices
 class RadarTests(unittest.TestCase):
     now = datetime(2026, 12, 12, tzinfo=timezone.utc)
 
+    def test_failed_only_is_not_a_full_pass(self):
+        with patch.dict(scanner.os.environ,{"FAILED_ONLY":"true"}), patch.object(scanner,"api",return_value=[]) as api:
+            scanner.fetch_due_scan_items(["m"], self.now)
+            params=api.call_args.kwargs["params"]
+            self.assertEqual(params["last_report->>failed"],"eq.1")
+            self.assertNotIn("or",params)
+
     def test_slow_query_spends_more_time_and_shared_work_runs_once(self):
         tasks = [dict(user_ids=list(u), monitor_ids=list(u)) for u in ("A","A","B","B","AB")]
         times = iter([0,18,18,19,19,20,20,21,21,22])

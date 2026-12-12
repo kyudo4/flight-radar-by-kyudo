@@ -248,6 +248,12 @@ def main():
             "on conflict (version) do nothing"
         )
         print(f"Applied {version}")
+    if os.getenv("INSTALL_RADAR_TIMER") == "true":
+        if not re.fullmatch(r"[a-z0-9]{20}", PROJECT_REF):
+            raise RuntimeError("Invalid project reference for scheduler")
+        timer = Path("supabase/radar_timer.sql").read_text(encoding="utf-8")
+        execute_sql(timer.replace("__PROJECT_REF__", PROJECT_REF))
+        print("Radar heartbeat installed")
 
 
 if __name__ == "__main__":

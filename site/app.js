@@ -30,6 +30,10 @@
   function hashToken(value) {
     return crypto.subtle.digest("SHA-256", new TextEncoder().encode(value)).then(buf => [...new Uint8Array(buf)].map(x => x.toString(16).padStart(2, "0")).join(""));
   }
+  let overview = {}, activeDay = "", favoritesOnly = false, monitorSerial = 0;
+  const fold = value => String(value || "").toLocaleLowerCase("pl-PL").normalize("NFD").replace(/[\u0300-\u036f]/g,"").replaceAll("ł","l");
+  const occupied = () => monitors.filter(m=>m.status!=="expired").length;
+  const money = n => Number(n).toLocaleString("pl-PL")+" zł";
   const csv = value => value.split(",").map(x => x.trim().toUpperCase()).filter(Boolean);
   const dateFmt = value => value ? new Date(value + "T12:00:00").toLocaleDateString("pl-PL") : "—";
   const dateTimeFmt = value => value ? new Date(value).toLocaleString("pl-PL", { dateStyle: "short", timeStyle: "short" }) : "jeszcze nie sprawdzono";
@@ -76,15 +80,15 @@
   }
 
   function airportSearchResults(query, selected) {
-    const needle = String(query || "").trim().toLocaleLowerCase("pl-PL");
+    const needle = fold(query).trim();
     if (!needle) return [];
     const selectedCodes = new Set(selected);
     return Object.entries(AIRPORTS).filter(([code, city]) => {
       if (selectedCodes.has(code)) return false;
-      return `${code} ${city}`.toLocaleLowerCase("pl-PL").includes(needle);
+      return fold(`${code} ${city}`).includes(needle);
     }).sort(([codeA, cityA], [codeB, cityB]) => {
       const rank = ([code, city]) => {
-        const codeValue = code.toLocaleLowerCase("pl-PL"), cityValue = city.toLocaleLowerCase("pl-PL");
+        const codeValue = code.toLocaleLowerCase("pl-PL"), cityValue = fold(city);
         return codeValue === needle ? 0 : cityValue.startsWith(needle) ? 1 : codeValue.startsWith(needle) ? 2 : 3;
       };
       return rank([codeA, cityA]) - rank([codeB, cityB]) || cityA.localeCompare(cityB, "pl");
@@ -92,10 +96,10 @@
   }
 
   function airportCodesForQuery(query) {
-    const needle = String(query || "").trim().toLocaleLowerCase("pl-PL");
+    const needle = fold(query).trim();
     if (!needle) return [];
     return Object.entries(AIRPORTS)
-      .filter(([code, city]) => `${code} ${city}`.toLocaleLowerCase("pl-PL").includes(needle))
+      .filter(([code, city]) => fold(`${code} ${city}`).includes(needle))
       .map(([code]) => code)
       .slice(0, 100);
   }
@@ -176,6 +180,8 @@
   }
 
   async function init() {
+    if ("serviceWorker" in navigator && location.protocol==="https:")
+      navigator.serviceWorker.register("./sw.js").catch(()=>{});
     $("themeButton").onclick = () => { document.body.classList.toggle("dark"); localStorage.setItem("afr-theme", document.body.classList.contains("dark") ? "dark" : "light"); };
     if (localStorage.getItem("afr-theme") === "dark") document.body.classList.add("dark");
     $("signOutButton").onclick = () => client?.auth.signOut();
@@ -196,13 +202,26 @@
       if (user?.id !== session?.user?.id) {
         window.FlightCharters.clear(); radarSection = "alerts";
         offers = []; monitors = []; priceHistory = {}; profile = null;
-        ["offerList","monitorList","userList","scanStatus","scanHistory","statusStrip"].forEach(id => $(id).replaceChildren());
+        overview = {}; monitorSerial++; activeDay = ""; favoritesOnly = false;
+        $("monitorDialog").close();
+        ["offerList","monitorList","userList","scanStatus","scanHistory","statusStrip","fareCalendar","adminHealth","offerMonitor","offerCount","deliverySummary"].forEach(id => $(id).replaceChildren());
       }
       user = session?.user || null;
       loadApp().catch(err => message(err.message));
     });
   }
 
+  async function refreshRadar(){
+    if(!user || profile?.status!=="active" || $("monitorDialog").open) return;
+    try {
+      await loadMonitors();
+      await loadOffers(true);
+      if(radarSection==="charters") await window.FlightCharters.open(client,monitors,airportLabel);
+      if(profile?.role==="admin") await loadAdmin();
+    } catch { $("statusStrip").textContent="Odświeżanie nie powiodło się. Spróbuj ponownie."; }
+  }
+  document.addEventListener("visibilitychange",()=>{ if(!document.hidden) refreshRadar(); });
+  window.addEventListener("pageshow",e=>{ if(e.persisted) refreshRadar(); });
   async function loadApp() {
     if (!user) { show("authView"); show("appView", false); show("appTabs", false); show("signOutButton", false); return; }
     show("authView", false); show("appView"); show("signOutButton"); $("userBadge").textContent = user.user_metadata?.preferred_username ? `@${user.user_metadata.preferred_username}` : "Telegram";
@@ -233,8 +252,11 @@
     $("closeDialog").onclick = $("cancelDialog").onclick = () => $("monitorDialog").close();
     $("monitorForm").onsubmit = saveMonitor;
     $("monitorTripType").onchange = updateRoundTripFields;
+    document.querySelectorAll("input[name=monitorCabin]").forEach(box=>box.onchange=updateMonitorEstimate);
+    $("offerMonitor").onchange = () => {activeDay=""; loadOffers(true);};
+    $("favoritesOnly").onclick = () => {favoritesOnly=!favoritesOnly; activeDay=""; loadOffers(true);};
     ["monitorFrom", "monitorTo", "monitorReturnFrom", "monitorReturnTo"].forEach(id => $(id).oninput = () => { updateDateConstraints(); updateMonitorEstimate(); });
-    $("refreshButton").onclick = async () => { await loadMonitors(); await loadOffers(true); };
+    $("refreshButton").onclick = refreshRadar;
     $("loadMoreOffersButton").onclick = () => loadOffers(false);
     ["offerSearch", "offerCabinFilter", "offerStarsFilter", "offerFreshnessFilter", "offerSort"].forEach(id => $(id).oninput = scheduleOffersReload);
   }
@@ -268,18 +290,49 @@
   }
 
   async function loadMonitors() {
+    const serial = ++monitorSerial;
+    const owner = user.id;
     const { data, error } = await client.from("monitors").select("*").eq("user_id", user.id).order("created_at", { ascending: false });
-    if (error) throw error; monitors = data || [];
+    if (error) throw error;
+    if (serial!==monitorSerial || owner!==user?.id) return;
+    monitors = data || [];
     monitorProgress = {};
-    await Promise.all(monitors.map(async monitor => {
+    const stats = client.rpc("radar_overview");
+    await Promise.all(monitors.filter(m=>m.status==="active").map(async monitor => {
       const result = await client.rpc("get_monitor_scan_progress", { p_monitor_id: monitor.id });
-      if (!result.error && result.data) monitorProgress[monitor.id] = result.data;
+      if (serial===monitorSerial && !result.error && result.data) monitorProgress[monitor.id] = result.data;
     }));
-    $("monitorCount").textContent = `${monitors.length}/2 wykorzystane`;
-    $("monitorList").innerHTML = monitors.length ? monitors.map(renderMonitor).join("") : `<div class="empty">Czysta karta. Ustaw własne kryteria, aby uruchomić pierwszy monitoring.</div>`;
+    const details = await stats;
+    if (serial!==monitorSerial || owner!==user?.id) return;
+    overview = Object.fromEntries((details.data || []).map(x=>[x.monitor_id,x]));
+    const picker = $("offerMonitor"), chosen = picker.value;
+    picker.replaceChildren(new Option("Wszystkie monitory",""),...monitors.filter(m=>m.status==="active").map(m=>new Option(m.name,m.id)));
+    picker.value = [...picker.options].some(o=>o.value===chosen) ? chosen : "";
+    if (!picker.value) activeDay="";
+    $("monitorCount").textContent = `${occupied()}/2 wykorzystane`;
+    $("newMonitorButton").disabled = occupied()>=2;
+    show("limitInfo",occupied()>=2);
+    const archived = monitors.filter(m=>m.status==="expired");
+    const archive = archived.length ? `<details class="archive"><summary>Wygasłe monitory (${archived.length})</summary>${archived.map(renderMonitor).join("")}</details>` : "";
+    $("monitorList").innerHTML = monitors.length ? monitors.filter(m=>m.status!=="expired").map(renderMonitor).join("")+archive : `<div class="empty">Czysta karta. Ustaw własne kryteria, aby uruchomić pierwszy monitoring.</div>`;
+    document.querySelectorAll("[data-open-monitor]").forEach(b=>b.onclick=()=>{
+      $("offerMonitor").value=b.dataset.openMonitor; favoritesOnly=false; activeDay="";
+      $("offerSearch").value=""; ["offerStarsFilter","offerCabinFilter","offerSort","offerFreshnessFilter"].forEach(id=>$(id).selectedIndex=0);
+      focusRadarSection("alerts"); loadOffers(true);
+    });
+    document.querySelectorAll("[data-duplicate]").forEach(b=>b.onclick=()=>{
+      const item=monitors.find(m=>m.id===b.dataset.duplicate);
+      openMonitorDialog({...item,id:null,name:item.name+" (kopia)"});
+    });
     document.querySelectorAll("[data-action='edit']").forEach(btn => btn.onclick = () => openMonitorDialog(monitors.find(m => m.id === btn.dataset.id)));
     document.querySelectorAll("[data-action='pause']").forEach(btn => btn.onclick = () => updateMonitor(btn.dataset.id, { status: btn.dataset.status === "active" ? "paused" : "active" }));
     document.querySelectorAll("[data-action='delete']").forEach(btn => btn.onclick = () => deleteMonitor(btn.dataset.id));
+  }
+
+  function nearMiss(info) {
+    if (!info || info.offers || !info.near_misses?.length) return "";
+    const labels = {budget:"Powyżej budżetu",duration:"Dłuższa podróż",stops:"Więcej przesiadek"};
+    return info.near_misses.map(x=>`<p class="field-help">${labels[x.reason]||"Poza filtrem"}: ${esc(x.origin)} → ${esc(x.destination)} · ${dateFmt(x.travel_date)}${x.return_date?" – "+dateFmt(x.return_date):""} · ${money(x.price)}</p>`).join("");
   }
 
   function scanBreakdown(progress) {
@@ -307,7 +360,16 @@
     const airlineRules = [(f.preferred_airlines || []).length ? `Preferowane: ${(f.preferred_airlines || []).join(", ")}` : "", (f.excluded_airlines || []).length ? `Wykluczone: ${(f.excluded_airlines || []).join(", ")}` : ""].filter(Boolean).join(" · ");
     const durationLabel = f.max_duration_h ? `maks. ${esc(f.max_duration_h)}h` : "bez limitu czasu";
     const dateLabel = f.trip_type === "round_trip" ? `${dateFmt(f.from)}–${dateFmt(f.to)} · powrót ${dateFmt(f.return_from)}–${dateFmt(f.return_to)}` : `${dateFmt(f.from)}–${dateFmt(f.to)}`;
-    return `<article class="monitor-card"><div class="monitor-card-head"><div><h3>${esc(m.name)}</h3><div class="monitor-route">${esc(route)}</div></div><span class="monitor-status ${m.status === "active" ? "status-active" : "status-suspended"}">${m.status === "active" ? "Aktywny" : "Wstrzymany"}</span></div><div class="monitor-info"><div class="monitor-info-row"><span>Klasa</span><strong>${esc(cabinLabel || "—")}</strong></div><div class="monitor-info-row"><span>Daty</span><strong>${esc(dateLabel)}</strong></div><div class="monitor-info-row"><span>Budżet</span><strong>Do ${esc(f.budget_pln ?? "—")} PLN</strong></div><div class="monitor-info-row"><span>Lot</span><strong>${durationLabel} · maks. ${esc(f.max_stops ?? "—")} przesiad.</strong></div><div class="monitor-info-row"><span>Telegram</span><strong>Wszystkie oferty spełniające filtry</strong></div>${airlineRules ? `<div class="monitor-info-row monitor-info-wide"><span>Linie</span><strong>${esc(airlineRules)}</strong></div>` : ""}<div class="monitor-info-row monitor-info-wide"><span>Status skanu</span><strong>${esc(queueLabel)} · ${esc(dateTimeFmt(m.last_scanned_at))} · ${esc(nextScan)}</strong></div></div>${scanBreakdown(progress)}<div class="card-actions"><button data-action="edit" data-id="${m.id}">Edytuj</button><button data-action="pause" data-id="${m.id}" data-status="${m.status}">${m.status === "active" ? "Wstrzymaj" : "Wznów"}</button><button data-action="delete" data-id="${m.id}">Usuń</button></div></article>`;
+    const clone = `<button data-duplicate="${m.id}" ${occupied()>=2?'disabled title="Limit 2 monitorów"':""}>Duplikuj</button>`;
+    if(m.status==="expired") return `<article class="monitor-card"><h3>${esc(m.name)}</h3><div>${esc(route)} · ${esc(dateLabel)}</div><div class="card-actions">${clone}<button data-action="delete" data-id="${m.id}">Usuń</button></div></article>`;
+    const info = overview[m.id];
+    const percent = progress?.total_count && progress.recent_count!=null ? Math.floor(100*progress.recent_count/progress.total_count) : null;
+    const meter = m.status==="active" ? `<div class="coverage">
+      <div><strong>${info ? "Aktualne oferty: "+Number(info.offers) : "Brak danych o ofertach"}</strong>
+      ${info?.cheapest ? "<strong>od "+money(info.cheapest)+"</strong>" : ""}</div>
+      ${percent!=null ? `<div><span>Pokrycie w 24 h</span><b>${percent}%</b></div><progress aria-label="Pokrycie w 24 godziny" max="100" value="${percent}"></progress>`:""}
+      ${nearMiss(info)}</div>` : "";
+    return `<article class="monitor-card"><div class="monitor-card-head"><div><h3>${esc(m.name)}</h3><div class="monitor-route">${esc(route)}</div></div><span class="monitor-status ${m.status === "active" ? "status-active" : "status-suspended"}">${m.status === "active" ? "Aktywny" : "Wstrzymany"}</span></div><div class="monitor-info"><div class="monitor-info-row"><span>Klasa</span><strong>${esc(cabinLabel || "—")}</strong></div><div class="monitor-info-row"><span>Daty</span><strong>${esc(dateLabel)}</strong></div><div class="monitor-info-row"><span>Budżet</span><strong>Do ${esc(f.budget_pln ?? "—")} PLN</strong></div><div class="monitor-info-row"><span>Lot</span><strong>${durationLabel} · maks. ${esc(f.max_stops ?? "—")} przesiad.</strong></div><div class="monitor-info-row"><span>Telegram</span><strong>Wszystkie oferty spełniające filtry</strong></div>${airlineRules ? `<div class="monitor-info-row monitor-info-wide"><span>Linie</span><strong>${esc(airlineRules)}</strong></div>` : ""}<div class="monitor-info-row monitor-info-wide"><span>Status skanu</span><strong>${esc(queueLabel)} · ${esc(dateTimeFmt(m.last_scanned_at))} · ${esc(nextScan)}</strong></div></div>${meter}${scanBreakdown(progress)}<div class="card-actions">${m.status==="active"?`<button class="open-results" data-open-monitor="${m.id}">Zobacz oferty</button>`:""}${clone}<button data-action="edit" data-id="${m.id}">Edytuj</button><button data-action="pause" data-id="${m.id}" data-status="${m.status}">${m.status === "active" ? "Wstrzymaj" : "Wznów"}</button><button data-action="delete" data-id="${m.id}">Usuń</button></div></article>`;
   }
 
   function updateRoundTripFields() {
@@ -363,7 +425,7 @@
     const total = pairs * origins * destinations * cabins;
     $("monitorQueryEstimate").textContent = total > MAX_MONITOR_COMBINATIONS
       ? `Za dużo kombinacji: ${total.toLocaleString("pl-PL")} (maksymalnie ${MAX_MONITOR_COMBINATIONS.toLocaleString("pl-PL")}). Zawęź lotniska, daty albo klasy.`
-      : `${trip === "round_trip" ? "Kombinacji wylot/powrót" : "Dat do sprawdzenia"}: ${total.toLocaleString("pl-PL")}. Kolejka będzie rotowana między monitorami. ${dateWindowHint}`;
+      : `${trip === "round_trip" ? "Kombinacji wylot/powrót" : "Kombinacji do sprawdzenia"}: ${total.toLocaleString("pl-PL")}. Kolejka będzie rotowana między monitorami. ${dateWindowHint}`;
   }
 
   function openMonitorDialog(monitor = null) {
@@ -377,16 +439,16 @@
     $("monitorTripType").value = f.trip_type || "one_way";
     $("monitorFrom").value = f.from || ""; $("monitorTo").value = f.to || "";
     $("monitorReturnFrom").value = f.return_from || ""; $("monitorReturnTo").value = f.return_to || "";
-    const selectedCabins = monitorCabins(f); document.querySelectorAll("input[name='monitorCabin']").forEach(input => { input.checked = selectedCabins.includes(input.value); }); $("monitorBudget").value = f.budget_pln || "";
+    const selectedCabins = monitor ? monitorCabins(f) : ["ECONOMY"]; document.querySelectorAll("input[name='monitorCabin']").forEach(input => { input.checked = selectedCabins.includes(input.value); }); $("monitorBudget").value = f.budget_pln || "";
     $("monitorDuration").value = f.max_duration_h || ""; $("monitorStops").value = Number.isInteger(f.max_stops) ? f.max_stops : "";
     $("monitorPreferredAirlines").value = (f.preferred_airlines || []).join(", ");
     $("monitorExcludedAirlines").value = (f.excluded_airlines || []).join(", "); $("monitorDirectOnly").checked = Boolean(f.direct_only);
-    $("telegramDrop").value = r.drop_percent || "";
+    $("telegramDrop").value = r.drop_percent || 10;
     $("formMessage").textContent = ""; updateRoundTripFields(); $("monitorDialog").showModal();
   }
 
   async function saveMonitor(e) {
-    e.preventDefault(); if (!editingMonitorId && monitors.length >= 2) { $("formMessage").textContent = "Limit dwóch monitorów na osobę."; return; }
+    e.preventDefault(); if (!editingMonitorId && occupied() >= 2) { $("formMessage").textContent = "Limit dwóch monitorów na osobę."; return; }
     const name = $("monitorName").value.trim();
     const origins = [...airportSelections.origins], destinations = [...airportSelections.destinations];
     const trip = $("monitorTripType").value, from = $("monitorFrom").value, to = $("monitorTo").value;
@@ -414,7 +476,9 @@
     const payload = { name, filters: f, app_rules: { min_stars: 1 }, telegram_rules: r, expires_at: f.to || null };
     let result;
     try {
-      const refreshed = { ...payload, last_scanned_at: null, next_scan_at: new Date().toISOString() };
+      const original = monitors.find(m=>m.id===editingMonitorId);
+      const changed = !original || Object.keys(f).some(k=>JSON.stringify(original.filters?.[k]??null)!==JSON.stringify(f[k]??null));
+      const refreshed = changed ? { ...payload, last_scanned_at: null, next_scan_at: new Date().toISOString() } : payload;
       result = editingMonitorId
         ? await client.from("monitors").update(refreshed).eq("id", editingMonitorId).eq("user_id", user.id).select("id").maybeSingle()
         : await client.from("monitors").insert({ ...payload, user_id: user.id }).select("id").single();
@@ -427,7 +491,7 @@
     $("formMessage").textContent = "Zapisano.";
     $("monitorDialog").close(); $("monitorForm").reset(); editingMonitorId = null; await loadMonitors(); await loadOffers(true);
   }
-  async function updateMonitor(id, patch) { const update = patch.status === "active" ? { ...patch, last_scanned_at: null, next_scan_at: new Date().toISOString() } : patch; try { const { error } = await client.from("monitors").update(update).eq("id", id).eq("user_id", user.id); if (error) throw error; await loadMonitors(); } catch (error) { alert(`Nie udało się zmienić monitora: ${error.message || "błąd połączenia"}`); } }
+  async function updateMonitor(id, patch) { const update = patch.status === "active" ? { ...patch, last_scanned_at: null, next_scan_at: new Date().toISOString() } : patch; try { const { error } = await client.from("monitors").update(update).eq("id", id).eq("user_id", user.id); if (error) throw error; await loadMonitors(); await loadOffers(true); } catch (error) { alert(`Nie udało się zmienić monitora: ${error.message || "błąd połączenia"}`); } }
   async function deleteMonitor(id) { if (!confirm("Usunąć ten monitoring?")) return; try { const { error } = await client.from("monitors").delete().eq("id", id).eq("user_id", user.id); if (error) throw error; await loadMonitors(); await loadOffers(true); } catch (error) { alert(`Nie udało się zmienić monitora: ${error.message || "błąd połączenia"}`); } }
 
   async function loadOffers(reset = true) {
@@ -443,6 +507,17 @@
     if (reset) { offerOffset = 0; offers = []; priceHistory = {}; }
     const from = offerOffset;
     const to = from + OFFER_PAGE_SIZE - 1;
+    const target = $("offerMonitor").value;
+    $("favoritesOnly").setAttribute("aria-pressed",String(favoritesOnly));
+    $("favoritesOnly").textContent = favoritesOnly ? "♥ Ulubione" : "♡ Ulubione";
+    const days = overview[target]?.calendar || [];
+    if (!days.some(x=>x.day===activeDay)) activeDay="";
+    $("fareCalendar").innerHTML = days.length ? `<details ${activeDay?"open":""}><summary>Najniższe ceny według dnia wylotu</summary>
+      <p class="field-help">Aktualne ceny całego monitora, przed dodatkowymi filtrami.</p><div class="fare-days">
+      ${days.map(x=>`<button type="button" aria-pressed="${x.day===activeDay}" data-day="${esc(x.day)}">${dateFmt(x.day)}<strong>${money(x.best)}</strong></button>`).join("")}</div></details>`:"";
+    $("fareCalendar").querySelectorAll("[data-day]").forEach(b=>b.onclick=()=>{
+      activeDay=activeDay===b.dataset.day?"":b.dataset.day;loadOffers(true);
+    });
     const displayQuery = String($("offerSearch")?.value || "").trim();
     const displayCabin = $("offerCabinFilter")?.value || "";
     const displayStars = Number($("offerStarsFilter")?.value || 0);
@@ -453,7 +528,7 @@
       // The RPC applies monitor filters before pagination. The compatibility
       // path below remains available while an older database is deploying the
       // migration, but production never paginates invalid matches first.
-      const current = await client.rpc("get_my_offer_matches", {
+      const args = {
         p_limit: OFFER_PAGE_SIZE,
         p_offset: from,
         p_query: displayQuery,
@@ -462,11 +537,19 @@
         p_freshness: displayFreshness,
         p_sort: displaySort,
         p_airport_codes: airportCodes,
-      });
+      };
+      let current = await client.rpc("radar_offers", {...args, p_monitor:target||null,p_day:activeDay||null,p_saved:favoritesOnly});
+      if (current.error && !target && !favoritesOnly && !activeDay && ["PGRST202","42883"].includes(current.error.code))
+        current=await client.rpc("get_my_offer_matches",args);
       if (user?.id !== requestOwner || queuedOfferReset) return;
+      if (current.error && (target || favoritesOnly || activeDay || !["PGRST202","42883"].includes(current.error.code))) {
+        $("offerList").textContent="Nie udało się odczytać wyników. Spróbuj odświeżyć.";
+        $("offerCount").textContent=""; show("loadMoreOffersButton",false); return;
+      }
       if (!current.error) {
         const page = (current.data || []).map(row => ({
           id: row.match_id,
+          bookmarked: row.bookmarked, other_min: row.other_min, total_count:row.total_count,
           monitor_id: row.monitor_id,
           offer_id: row.offer_id,
           stars: row.stars,
@@ -507,10 +590,10 @@
         }
         offers = reset ? page : [...offers, ...page];
         offerOffset += page.length;
-        offersHaveMore = page.length === OFFER_PAGE_SIZE;
+        offersHaveMore = page.length === OFFER_PAGE_SIZE && (page[0].total_count==null || offerOffset<page[0].total_count);
         show("loadMoreOffersButton", offersHaveMore);
         renderOffers();
-        const last = offers[0]?.updated_at;
+        const last = offers.map(m=>m.flight_offers.last_seen_at).filter(Boolean).sort().pop();
         const telegramStatus = telegramConnectionReady ? "✅ Telegram połączony" : "⚠️ Telegram niepołączony — otwórz bota i wyślij /start";
         $("statusStrip").innerHTML = `<span>🔎 <strong>Ostatnia oferta:</strong> ${last ? new Date(last).toLocaleString("pl-PL") : "brak aktualnych ofert"}</span><span>⏱ Plan: 4 skany na dobę + wznowienia</span><span>${telegramStatus}</span>`;
         return;
@@ -596,16 +679,33 @@
       if (freshness === "stale" && !stale) return false;
       const haystack = `${offer.route || ""} ${routeName(offer.route)} ${offer.airline_name || ""} ${offer.source || ""}`.toLowerCase();
       const normalizedCabin = String(offer.cabin || "").replace("-", "_");
-      return (!query || haystack.includes(query)) && (!cabin || normalizedCabin === cabin) && Number(match.stars || 0) >= minStars;
+      return (!query || fold(haystack).includes(fold(query))) && (!cabin || normalizedCabin === cabin) && Number(match.stars || 0) >= minStars;
     }).sort((a, b) => {
       const ao = offerData(a), bo = offerData(b);
       if (sort === "price") return Number(ao.price_pln || Infinity) - Number(bo.price_pln || Infinity);
       if (sort === "stars") return Number(b.stars || 0) - Number(a.stars || 0) || Number(ao.price_pln || Infinity) - Number(bo.price_pln || Infinity);
       return new Date(b.updated_at || 0) - new Date(a.updated_at || 0);
     });
-    $("offerCount").textContent = offers.length ? `Pokazano ${filtered.length} z ${offers.length}` : "";
-    $("offerList").innerHTML = filtered.length ? filtered.map(renderOffer).join("") : `<div class="empty">${!monitors.length ? "Nie masz jeszcze monitora. W zakładce Moje monitory wybierz + Nowy." : "Nie ma ofert dla tych filtrów widoku. W Moich monitorach sprawdzisz, ile tras skaner już sprawdził."}</div>`;
+    $("offerCount").textContent = offers.length ? `Pokazano ${filtered.length} z ${offers[0].total_count ?? offers.length}` : "";
+    $("offerList").innerHTML = filtered.length ? filtered.map(renderOffer).join("") : `<div class="empty">${favoritesOnly ? "Nie ma ulubionych dla tych filtrów. Wybierz ♡ Zapisz przy ofercie." : !monitors.length ? "Nie masz jeszcze monitora. W zakładce Moje monitory wybierz + Nowy." : "Nie ma ofert dla tych filtrów widoku. W Moich monitorach sprawdzisz, ile tras skaner już sprawdził."}</div>`;
     document.querySelectorAll("[data-feedback]").forEach(btn => btn.onclick = () => sendFeedback(btn.dataset.feedback, btn.dataset.match));
+    if (!filtered.length && !favoritesOnly) {
+      for (const m of monitors.filter(m=>m.status==="active" && (!$("offerMonitor").value || m.id===$("offerMonitor").value))) {
+        const info=overview[m.id], report=scanBreakdown(monitorProgress[m.id]);
+        if (info && !info.offers && report) $("offerList").insertAdjacentHTML("beforeend",
+          `<article class="monitor-card"><strong>${esc(m.name)}</strong>${nearMiss(info)}${report.replace("<details ","<details open ")}</article>`);
+      }
+    }
+    document.querySelectorAll("[data-bookmark]").forEach(b=>b.onclick=async()=>{
+      const m=offers.find(m=>m.id===b.dataset.bookmark);
+      if (!m) return;
+      b.disabled=true;
+      const result=await client.rpc("radar_bookmark",{p_id:m.id,p_saved:!m.bookmarked});
+      b.disabled=false;
+      if(result.error || !result.data) return alert("Nie zapisano zmiany. Spróbuj ponownie.");
+      m.bookmarked=!m.bookmarked;
+      if(favoritesOnly) await loadOffers(true); else renderOffers();
+    });
   }
   // Match the database's per-offer window on the compatibility path as well.
   function isOfferVerified(offer) {
@@ -638,7 +738,9 @@
     const journeyRows = isVerifiedRoundTrip
       ? `<div class="offer-info-row"><span>Wylot</span><strong>${esc(leg(raw.outbound_duration_h))} · ${esc(stops(raw.outbound_stops))}</strong></div><div class="offer-info-row"><span>Powrót</span><strong>${esc(leg(raw.return_duration_h))} · ${esc(stops(raw.return_stops))}</strong></div>`
       : `<div class="offer-info-row"><span>Podróż</span><strong>${esc(leg(o.duration_minutes ? Number(o.duration_minutes) / 60 : null))} · ${esc(stops(o.stops))}</strong></div>`;
-    return `<article class="offer-card"><div class="offer-card-head"><div class="offer-card-title"><div class="stars" aria-label="Ocena: ${m.stars || 1} na 5">${"⭐".repeat(m.stars || 1)}</div><div class="route">${esc(routeName(o.route))}</div></div><div class="price">${Number(o.price_pln || 0).toLocaleString("pl-PL")} PLN</div></div><div class="offer-info"><div class="offer-info-row"><span>Linia</span><strong>${esc(o.airline_name || "—")}</strong></div><div class="offer-info-row"><span>Klasa</span><strong>${esc(CABINS[o.cabin] || o.cabin || "—")}</strong></div><div class="offer-info-row offer-info-wide"><span>Termin</span><strong>${esc(dates)}</strong></div>${journeyRows}<div class="offer-info-row"><span>Samolot</span><strong>${o.aircraft ? `🛫 ${esc(o.aircraft)}` : "—"}</strong></div><div class="offer-info-row"><span>Źródło</span><strong>${esc(String(o.source || "—").replace(" (cena na żywo)", ""))} · odczyt: ${esc(dateTimeFmt(o.last_seen_at))}</strong></div></div>${tags ? `<div class="tags">${tags}</div>` : ""}${renderPriceHistory(o)}<div class="card-actions"><button data-feedback="buy" data-match="${m.id}">👍 Kupiłbym</button><button data-feedback="expensive" data-match="${m.id}">💸 Za drogo</button><button data-feedback="skip" data-match="${m.id}">🙅 Nie</button></div><a href="${safeHref(o.link)}" target="_blank" rel="noopener noreferrer">${String(o.source || "").includes("Google") && !raw.purchase_link_verified ? "Sprawdź cenę w Google Flights" : "Otwórz ofertę"} →</a></article>`;
+    return `<article class="offer-card"><div class="offer-card-head"><div class="offer-card-title"><div class="stars" aria-label="Ocena: ${m.stars || 1} na 5">${"⭐".repeat(m.stars || 1)}</div><div class="route">${esc(routeName(o.route))}</div></div><div class="price">${Number(o.price_pln || 0).toLocaleString("pl-PL")} PLN</div></div><div class="offer-info"><div class="offer-info-row"><span>Linia</span><strong>${esc(o.airline_name || "—")}</strong></div><div class="offer-info-row"><span>Klasa</span><strong>${esc(CABINS[o.cabin] || o.cabin || "—")}</strong></div><div class="offer-info-row offer-info-wide"><span>Termin</span><strong>${esc(dates)}</strong></div>${journeyRows}<div class="offer-info-row"><span>Samolot</span><strong>${o.aircraft ? `🛫 ${esc(o.aircraft)}` : "—"}</strong></div><div class="offer-info-row"><span>Źródło</span><strong>${esc(String(o.source || "—").replace(" (cena na żywo)", ""))} · odczyt: ${esc(dateTimeFmt(o.last_seen_at))}</strong></div></div>${tags ? `<div class="tags">${tags}</div>` : ""}${renderPriceHistory(o)}
+      ${isOfferVerified(o)&&m.other_min?`<p class="comparison">Najtańszy inny termin na tej trasie w tej klasie: ${money(m.other_min)} · ${o.price_pln==m.other_min?"ta sama cena":money(Math.abs(o.price_pln-m.other_min))+(o.price_pln<m.other_min?" drożej":" taniej")}</p>`:""}
+      <div class="card-actions"><button data-bookmark="${m.id}" aria-pressed="${Boolean(m.bookmarked)}">${m.bookmarked?"♥ Zapisano":"♡ Zapisz"}</button><button data-feedback="buy" data-match="${m.id}">👍 Kupiłbym</button><button data-feedback="expensive" data-match="${m.id}">💸 Za drogo</button><button data-feedback="skip" data-match="${m.id}">🙅 Nie</button></div><a href="${safeHref(o.link)}" target="_blank" rel="noopener noreferrer">${String(o.source || "").includes("Google") && !raw.purchase_link_verified ? "Sprawdź cenę w Google Flights" : "Otwórz ofertę"} →</a></article>`;
   }
   async function sendFeedback(verdict, matchId) { const { error } = await client.from("feedback").upsert({ user_id: user.id, match_id: matchId, verdict }, { onConflict: "user_id,match_id" }); if (error) { alert(error.message); return; } const updated = await client.from("user_matches").update({ feedback: verdict }).eq("id", matchId).eq("user_id", user.id); if (updated.error) { alert(updated.error.message); return; } const label = { buy: "Kupiłbym", expensive: "Za drogo", skip: "Pominięto" }[verdict] || verdict; alert(`Zapisano: ${label}`); }
   async function signInWithTelegram() {
@@ -693,9 +795,38 @@
     document.querySelectorAll("[data-action='delete-user']").forEach(btn => btn.onclick = async () => { if (!confirm("Usunąć konto, jego monitory i alerty? Tego nie można cofnąć.")) return; const result = await client.rpc("admin_delete_profile", { target_id: btn.dataset.user }); if (result.error || result.data !== true) alert(result.error?.message || "Nie usunięto konta."); else await loadAdmin(); });
     $("inviteButton").onclick = createInvite;
     $("scanDueButton").onclick = () => requestImmediateScan(false);
+    $("scanErrorsButton").onclick = () => requestImmediateScan(false,true);
     $("scanFullButton").onclick = () => requestImmediateScan(true);
     await loadScanStatus();
+    const health = await client.rpc("radar_admin");
+    if(profile?.role==="admin") renderAdminHealth(users,health.data,scanHistoryRows);
   }
+  function renderAdminHealth(users, stats, scans) {
+    if (!stats?.rows) { $("adminHealth").textContent="Brak szczegółów monitorów."; return; }
+    const last = scans.find(s=>s.finished_at);
+    const good = scans.filter(s=>["ok","partial"].includes(s.status) && s.finished_at && s.due_count>s.deferred_count);
+    const completed = good.reduce((n,s)=>n+s.due_count-s.deferred_count,0);
+    const minutes = good.reduce((n,s)=>n+(Date.parse(s.finished_at)-Date.parse(s.started_at))/60000,0);
+    const eta = !last || last.deferred_count==null || !completed || last.status==="blocked" || last.status==="error" ? "brak danych" :
+      Math.ceil(last.deferred_count*minutes/completed)+" min pracy skanera (bez przerw i nowych zadań)";
+    const src = stats.sources || {}, timer=stats.timer || {};
+    const sourceLabel = {ok:"działa",error:"błąd",blocked:"blokada",partial:"częściowo",idle:"brak zapytań"};
+    const feeds = Object.entries(src.rss||{}).map(([name,ok])=>esc(name)+": "+(ok?"OK":"błąd")).join(" · ");
+    const late = !timer.tick || Date.now()-Date.parse(timer.tick)>25*60000;
+    $("adminHealth").innerHTML=`<section class="health-panel"><h3>Stan systemu</h3>
+      <p class="${late?"scan-health-warning":""}">Zegar Supabase: ${late?"brak świeżego sygnału":dateTimeFmt(timer.tick)}</p>
+      <p>Google Flights: ${sourceLabel[src.google]||"brak danych"} · ${dateTimeFmt(src.at)}<br>
+      Rainbow: ${Date.now()-Date.parse(stats.charters)>43200000?"nieaktualne · ":""}${dateTimeFmt(stats.charters)}<br>RSS: ${feeds||"brak danych"}</p>
+      <p>Szacowany czas pozostałej pracy: ${eta}</p><h3>Monitory · ostatnie 24 h</h3>
+      ${stats.rows.map(m=>{
+        const u=users.find(u=>u.id===m.user_id);
+        const overdue=Date.now()-Date.parse(m.checked||m.created_at)>8*3600000;
+        return `<div class="health-row"><strong>${esc(u?.display_name || u?.email || "Użytkownik")} · ${esc(m.name)}</strong>
+          <span>Sprawdzono ${Number(m.recent)}/${Number(m.total)} · błędy: ${Number(m.failed)} · aktualne oferty: ${Number(m.found)} · wysłane alerty lotnicze: ${Number(m.sent)}</span>
+          <small class="${overdue?"scan-health-warning":""}">${overdue?"Bez skanu ponad 8 h · ":""}Ostatni wynik: ${dateTimeFmt(m.checked)}</small></div>`;
+      }).join("")||"Brak aktywnych monitorów"}</section>`;
+  }
+  let scanHistoryRows = [];
   const SCAN_STATUS_LABELS = { queued: "W kolejce", running: "W toku", ok: "OK", partial: "Częściowy", blocked: "Zablokowany", error: "Błąd" };
   const scanStatusLabel = value => SCAN_STATUS_LABELS[String(value || "")] || "Nieznany";
   const scanStatusClass = value => value === "ok" ? "active" : value === "running" || value === "queued" ? "pending" : "suspended";
@@ -707,7 +838,7 @@
       ({ data, error } = await client.from("scan_runs").select("id,started_at,finished_at,query_count,standard_limit,first_limit,blocked,offer_count,status,error").order("started_at", { ascending: false }).limit(8));
     }
     if (error) { $("scanStatus").textContent = "Brak danych o skanach."; return null; }
-    const rows = data || [], latest = rows[0];
+    const rows = data || [], latest = rows[0]; scanHistoryRows = rows;
     const coverage = row => row.coverage_percent == null ? "" : ` · pokrycie: ${Number(row.coverage_percent).toLocaleString("pl-PL", { maximumFractionDigits: 2 })}%`;
     const queue = row => row.due_count == null ? "" : ` · pozostało: ${Number(row.deferred_count||0)} · zaplanowano: ${row.selected_count || 0}/${row.due_count || 0} · pozycje kolejki: ${row.due_item_count == null ? "—" : `${row.due_item_count}/${row.total_queue_count || 0}`}`;
     const lastScanTime = latest ? new Date(latest.finished_at || latest.started_at || 0).getTime() : 0;
@@ -722,8 +853,8 @@
     $("scanHistory").innerHTML = rows.length ? `<h3>Historia skanów</h3>${rows.map(row => `<div class="scan-row"><span class="status-${scanStatusClass(row.status)}">${esc(scanStatusLabel(row.status))}</span><span>${esc(dateTimeFmt(row.started_at))}</span><span>${row.query_count || 0} zapytań · ${row.offer_count || 0} ofert${queue(row)}${coverage(row)}</span>${scanErrorDetails(row.error)}</div>`).join("")}` : "";
     return latest;
   }
-  async function requestImmediateScan(fullQueueScan = false) {
-    const button = $(fullQueueScan ? "scanFullButton" : "scanDueButton"), output = $("scanNowMessage");
+  async function requestImmediateScan(fullQueueScan = false,failedOnly = false) {
+    const button = $(failedOnly ? "scanErrorsButton" : fullQueueScan ? "scanFullButton" : "scanDueButton"), output = $("scanNowMessage");
     button.disabled = true; output.textContent = fullQueueScan ? "Uruchamianie pełnej kolejki…" : "Uruchamianie zaległych skanów…"; output.className = "message";
     try {
       const { data: sessionData, error: sessionError } = await client.auth.getSession();
@@ -731,11 +862,11 @@
       const response = await fetch(`${cfg.supabaseUrl}/functions/v1/admin-scan`, {
         method: "POST",
         headers: { "Content-Type": "application/json", apikey: cfg.supabaseAnonKey, Authorization: `Bearer ${sessionData.session.access_token}` },
-        body: JSON.stringify({ full_queue_scan: fullQueueScan })
+        body: JSON.stringify({ full_queue_scan: fullQueueScan, failed_only: failedOnly })
       });
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(body.error || "Nie udało się uruchomić skanu.");
-      output.textContent = fullQueueScan ? "Pełny skan kolejki jest w kolejce. Status będzie aktualizowany automatycznie." : "Zaległe skany są w kolejce. Status będzie aktualizowany automatycznie."; output.className = "message good";
+      output.textContent = fullQueueScan ? "Zlecono pełny skan." : failedOnly ? "Zlecono ponowienie błędów." : "Zlecono skan zaległych pozycji."; output.className = "message good";
       loadScanStatus();
       pollScanStatus(body.run_id || null);
     } catch (error) {
@@ -744,7 +875,7 @@
       window.setTimeout(() => { button.disabled = false; }, 4000);
     }
   }
-  async function pollScanStatus(runId, requestedAt = Date.now()) { for (let attempt = 0; attempt < 240; attempt++) { await new Promise(resolve => window.setTimeout(resolve, 5000)); const latest = await loadScanStatus(); if (!latest || (runId && latest.id !== runId) || (!runId && new Date(latest.started_at || 0).getTime() < requestedAt - 5000)) continue; if (["ok", "partial", "blocked", "error"].includes(latest.status)) { const output = $("scanNowMessage"); output.textContent = `Skan zakończony: ${latest.status}. Zapytania: ${latest.query_count || 0}, oferty: ${latest.offer_count || 0}.`; output.className = latest.status === "ok" ? "message good" : "message"; return; } } $("scanNowMessage").textContent = "Skan nadal trwa. Status sprawdzisz w historii skanów."; }
+  async function pollScanStatus(runId, requestedAt = Date.now()) { for (let attempt = 0; attempt < 600; attempt++) { await new Promise(resolve => window.setTimeout(resolve, 5000)); const latest = await loadScanStatus(); if (!latest || (runId && latest.id !== runId) || (!runId && new Date(latest.started_at || 0).getTime() < requestedAt - 5000)) continue; if (["ok", "partial", "blocked", "error"].includes(latest.status)) { const output = $("scanNowMessage"); output.textContent = `Skan zakończony: ${scanStatusLabel(latest.status)}. Zapytania: ${latest.query_count || 0}, oferty: ${latest.offer_count || 0}.`; output.className = latest.status === "ok" ? "message good" : "message"; await refreshRadar(); return; } } $("scanNowMessage").textContent = "Skan nadal trwa. Status sprawdzisz w historii skanów."; }
   async function copyInviteLink(link, button) {
     let copied = false;
     try {

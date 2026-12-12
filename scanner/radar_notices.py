@@ -22,10 +22,12 @@ def instant(value):
 
 def charter_notice(item, now):
     kind = item.get("kind")
-    if kind not in {"direct","combined","round_trip"}:
+    if kind not in {"direct","combined","round_trip","feeder"}:
         return None
     legs = [item["leg"]]
-    if kind != "direct":
+    if kind == "feeder":
+        legs.insert(0,item["feeder"])
+    elif kind != "direct":
         legs.append(item["onward" if kind=="combined" else "return_leg"])
     if sum(l["price"] for l in legs) != item["price"] or item["price"] <= 0:
         return None
@@ -36,16 +38,20 @@ def charter_notice(item, now):
         when = instant(leg["depart_at"])
         url = urlsplit(leg["link"])
         if (when <= now or url.scheme != "https" or
-                url.netloc != ("www.google.com" if i and kind=="combined" else "r.pl")):
+                url.netloc != ("www.google.com" if (i and kind=="combined") or (not i and kind=="feeder") else "r.pl")):
             return None
         label = "Wylot" if not i else "Powrót" if kind=="round_trip" else "Dalszy lot"
+        if kind=="feeder":
+            label = "Dolot" if not i else "Czarter do Polski"
         route = " → ".join("%s (%s)" % (CITIES.get(code, code),code) for code in (leg["origin"],leg["destination"]))
         lines += ["", "%s: %s" % (label,html.escape(route)), "%s · %s · %d zł" %
                   (when.strftime("%d.%m.%Y %H:%M"), html.escape(leg["airline"]),leg["price"]),
                   '<a href="%s">Sprawdź rejs %s</a>' % (html.escape(leg["link"]),html.escape(leg.get("number","")))]
         identity.append([leg["origin"],leg["destination"],leg["depart_at"],leg.get("number"),leg["airline"]])
     if len(legs)>1:
-        lines.append("Dwa osobne bilety." + (" Samodzielna przesiadka." if kind=="combined" else ""))
+        lines.append("Dwa osobne bilety." + (" Samodzielna przesiadka." if kind in {"combined","feeder"} else ""))
+    if kind=="feeder":
+        lines.append("Sprawdź, czy organizator dopuszcza powrót bez wcześniejszego przylotu jego rejsem.")
     lines.append("Klasa niepotwierdzona. Sprawdź cenę, bagaż i warunki przewoźnika przed zakupem.")
     return "charter:"+hashlib.sha256(json.dumps(identity).encode()).hexdigest(), "\n".join(lines)
 

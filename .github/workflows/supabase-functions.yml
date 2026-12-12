@@ -43,6 +43,11 @@ jobs:
             test "$attempt" -lt 3 || exit 1
             sleep $((attempt * 15))
           done
+      - name: Deploy single-use scheduler
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
+        run: supabase functions deploy radar-clock --project-ref "$SUPABASE_PROJECT_REF" --no-verify-jwt
       - name: Deploy administrator scan
         env:
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}

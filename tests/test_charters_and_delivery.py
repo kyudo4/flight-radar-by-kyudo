@@ -165,6 +165,26 @@ class InboundCharterTest(unittest.TestCase):
         self.assertFalse(self.back(origin="CUN",dep_clock="16:50",arr_clock="09:45",shift=None,duration="10:55"))
         self.assertIsNone(rainbow.inbound_times("BKK",date(2027,3,28),time(0),time(2,30),None,500))
 
+    def test_feeder_before_charter_to_poland(self):
+        import radar_notices
+        back,=self.back()
+        f=dict(F,origins=["HKT"],destinations=["WAW"],to=back["date"],max_duration_h=20,max_stops=1)
+        f["from"]=back["date"]
+        board={"WAW":[back]}
+        key=("HKT","BKK","2027-02-05")
+        self.assertIn((back,key),list(charter.feeder_plan(f,board,NOW)))
+        flight=dict(departure="7:30 AM on February 5, 2027",airline_name="Example",
+                    stops=0,rendered_card=True,duration_h=1.5,price_pln=150)
+        results=charter.build_results(f,board,{key:[flight]},NOW)
+        self.assertEqual(len(results),1)
+        item=results[0]
+        self.assertEqual((item["kind"],item["price"],item["wait_minutes"],item["minutes"]),("feeder",750,240,990))
+        self.assertIn("Czarter do Polski",radar_notices.charter_notice(item,NOW)[1])
+        for patch in [dict(max_stops=0),dict(max_duration_h=16),dict(budget_pln=749),dict(direct_only=True)]:
+            self.assertFalse(charter.build_results({**f,**patch},board,{key:[flight]},NOW))
+        for departure in ("7:31 AM on February 5, 2027","7:30 AM on February 4, 2027"):
+            self.assertFalse(charter.build_results(f,board,{key:[dict(flight,departure=departure)]},NOW))
+
     def test_inbound_matches_monitor_by_local_departure_and_actual_route(self):
         back, = self.back()
         f={**F,"origins":["BKK"],"destinations":["WAW"],"from":back["date"],"to":back["date"]}

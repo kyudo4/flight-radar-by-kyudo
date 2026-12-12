@@ -39,8 +39,15 @@ window.supabase={createClient(){return {
     },order(){return q},single(){return q},maybeSingle(){return q},
       then(ok,err){return Promise.resolve({data:data[table],error:null}).then(ok,err)}}; return q;
   },
-  async rpc(name,p){if(name==="get_my_offer_matches"){
+  async rpc(name,p){
+    if(name==="radar_overview")return {data:[{monitor_id:"m",offers:1,cheapest:1300,calendar:[{day:"2027-01-30",best:1300}]}]};
+    if(name==="radar_bookmark"){ window.saved=p.p_saved; return {data:true}; }
+    if(name==="radar_offers" || name==="get_my_offer_matches"){
     window.testQueries.push(p.p_query); document.documentElement.dataset.lastQuery=p.p_query;
+    if(p.p_monitor==="m" && (!p.p_saved || window.saved)) return {data:[{
+      match_id:"match",monitor_id:"m",offer_id:"o",bookmarked:window.saved,route:"WAW → HKT",
+      total_count:1,other_min:1590,stars:5,price_pln:1300,airline_name:"Test",cabin:"ECONOMY",
+      travel_date:"2027-01-30",verification_status:"verified",last_seen_at:"2026-12-12T10:00:00Z"}]};
     if(p.p_query==="Bangkok") await new Promise(resolve=>window.releaseFirst=resolve);
   } return {data:name==="get_monitor_scan_progress"?{total_count:9,recent_count:4,scanned_count:5,
     failed:1,due_count:3,budget:7}:[],error:null};}
@@ -53,7 +60,7 @@ def run():
             b = p.chromium.launch(channel="chrome", headless=True)
         except Exception:
             b = p.chromium.launch(headless=True)
-        for width in (360, 1280):
+        for width in (360, 412, 1280):
             page = b.new_page(viewport={"width":width,"height":800})
             page.clock.set_fixed_time(datetime(2026,12,12,12,tzinfo=timezone.utc))
             errors=[]
@@ -80,12 +87,32 @@ def run():
             expect(page.locator("html")).to_have_attribute("data-last-query","GDN")
             page.get_by_role("button",name="Moje monitory").click()
             expect(page.locator("#monitorList")).to_contain_text("Tajlandia")
+            expect(page.locator("#newMonitorButton")).to_be_disabled()
+            page.locator("#monitorList button[data-action=edit]").first.click()
+            page.locator("input[name=monitorCabin][value=BUSINESS]").check()
+            expect(page.locator("#monitorQueryEstimate")).to_contain_text("sprawdzenia: 2")
+            page.locator("#monitorOrigins").fill("Gdansk")
+            expect(page.locator("#monitorOriginsSuggestions")).to_contain_text("GDN")
+            assert page.locator("#monitorDialog").evaluate("el=>el.scrollWidth<=el.clientWidth")
+            page.locator("#cancelDialog").click()
             report = page.locator("#monitorList details").first
             report.locator("summary").click()
             expect(report).to_contain_text("Sprawdzone w 24 h: 4 z 9")
             expect(report).to_contain_text("cena: 7")
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             expect(search).not_to_be_visible()
+            page.locator("[data-open-monitor=m]").click()
+            expect(page.locator("#offerMonitor")).to_have_value("m")
+            expect(page.locator("#offerList")).to_contain_text("Najtańszy inny termin")
+            page.locator("#fareCalendar summary").click()
+            page.locator("[data-day]").first.click()
+            expect(page.locator("[data-day]")).to_have_attribute("aria-pressed","true")
+            page.locator("[data-bookmark]").click()
+            expect(page.locator("[data-bookmark]")).to_have_attribute("aria-pressed","true")
+            page.locator("#favoritesOnly").click()
+            expect(page.locator("#favoritesOnly")).to_have_attribute("aria-pressed","true")
+            page.locator("[data-bookmark]").click()
+            expect(page.locator("#offerList")).to_contain_text("Nie ma ulubionych")
             page.get_by_role("button",name="Czartery",exact=True).click()
             expect(page.locator("#charterList")).to_contain_text("cena całości nieznana")
             expect(page.get_by_text("Poszukaj dalszego lotu ↗")).to_have_attribute("href","https://www.google.com/travel/flights")
@@ -117,7 +144,7 @@ def run():
             assert not errors, errors
             page.close()
         b.close()
-    print("Dashboard: 360px + desktop, outbound/inbound filters and two separately priced return tickets OK")
+    print("Dashboard: 360/412px + desktop, airport picker, class count, filters and return tickets OK")
 
 if __name__ == "__main__":
     run()
