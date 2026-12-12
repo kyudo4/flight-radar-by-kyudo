@@ -90,7 +90,7 @@ def deliver_pending(limit=50):
             attempts = int(row.get("attempts") or 1)
             status = "dead" if attempts >= MAX_ATTEMPTS else "retry"
             _finish(row, status=status, error=error)
-            result[status] += 1
+            result["retried" if status == "retry" else "dead"] += 1
     return result
 
 

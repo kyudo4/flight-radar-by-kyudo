@@ -514,7 +514,7 @@ class FlightRadarRegressionTests(unittest.TestCase):
                 with self.assertRaises(google_browser.BrowserCapacityError):
                     google_browser._consume_query_slot()
 
-    def test_round_trip_without_exact_return_is_an_empty_result_not_source_failure(self):
+    def test_round_trip_outbound_repeated_as_return_is_not_verified_or_empty(self):
         outbound = [{
             "airline_name": "Air France", "price_pln": 4500,
             "duration_h": 13.0, "stops": 1, "departure": "10:00 → 20:00",
@@ -527,23 +527,18 @@ class FlightRadarRegressionTests(unittest.TestCase):
                 return type("Heading", (), {"wait_for": lambda self, timeout=None: None})()
 
         with patch.object(google_browser, "_page", return_value=Page()), \
-             patch.object(google_browser, "_load_cards", side_effect=[outbound, outbound, [{
-                 "airline_name": "Air France", "price_pln": 4500,
-                 "duration_h": 14.0, "stops": 1, "departure": "09:00 → 19:00",
-                 "_label": "return",
-             }]]), \
-             patch.object(google_browser, "_click_card", side_effect=[True, False]), \
-             patch.object(google_browser, "_selected_itinerary_link", return_value=""):
-            with self.assertRaises(google_browser.BrowserNoFlightsError):
+             patch.object(google_browser, "_load_cards", side_effect=[outbound, outbound]), \
+             patch.object(google_browser, "_click_card", return_value=True):
+            with self.assertRaises(google_browser.BrowserParseError):
                 google_browser.fetch_rendered("https://google.test", return_date="2027-03-12")
 
     def test_round_trip_picker_accepts_return_cards_when_heading_copy_changes(self):
         outbound = [{"airline_name": "Air France", "price_pln": 4500,
                      "duration_h": 13.0, "stops": 1, "departure": "10:00 → 20:00",
-                     "_label": "outbound"}]
+                     "_label": "Leaves Warsaw at 10AM and arrives at Paris at 8PM"}]
         inbound = [{"airline_name": "Air France", "price_pln": 4500,
                     "duration_h": 14.0, "stops": 1, "departure": "09:00 → 19:00",
-                    "_label": "return"}]
+                    "_label": "Leaves Paris at 9AM and arrives at Warsaw at 7PM"}]
 
         class ChangedHeadingPage:
             url = "https://google.test/return"
@@ -555,12 +550,12 @@ class FlightRadarRegressionTests(unittest.TestCase):
                 return Locator()
 
         with patch.object(google_browser, "_page", return_value=ChangedHeadingPage()), \
-             patch.object(google_browser, "_load_cards", side_effect=[outbound, outbound, inbound, inbound]), \
-             patch.object(google_browser, "_wait_for_cards", return_value=["return"]), \
-             patch.object(google_browser, "_click_card", return_value=True), \
-             patch.object(google_browser, "_selected_itinerary_link", return_value="https://google.test/travel/flights/booking"):
+             patch.object(google_browser, "_load_cards", side_effect=[outbound, inbound]) as load, \
+             patch.object(google_browser, "_click_card", return_value=True):
             result = google_browser.fetch_rendered("https://google.test", return_date="2027-03-12")
         self.assertTrue(result[0]["round_trip_verified"])
+        self.assertFalse(result[0]["purchase_link_verified"])
+        self.assertEqual(load.call_count, 2)
 
     def test_no_flights_fallback_is_returned_as_an_empty_result(self):
         with patch.object(gflights, "_fetch_server", side_effect=gflights.SourceParseError("payload moved")), \
@@ -1545,7 +1540,7 @@ class FlightRadarRegressionTests(unittest.TestCase):
         self.assertIn('from("flight_offers")', app)
         self.assertIn('.in("id", offerIds)', app)
         self.assertIn('.range(from, to)', app)
-        self.assertIn('if (offersLoading) return;', app)
+        self.assertIn('if (offersLoading) { if (reset) queuedOfferReset = true;', app)
         self.assertIn('flight_offers: byId.get(match.offer_id) || null', app)
         self.assertIn('monitor?.filters?.budget_pln', app)
         self.assertIn('id="loadMoreOffersButton"', (ROOT / "site" / "index.html").read_text())
@@ -1626,7 +1621,7 @@ class FlightRadarRegressionTests(unittest.TestCase):
         self.assertIn("suggestions.onpointerdown = chooseSuggestion", app)
         self.assertIn("event.preventDefault();", app)
         self.assertIn("Zakres dat: maksymalnie 14 dni.", app)
-        self.assertIn('app.js?v=20260821-1', html)
+        self.assertIn('app.js?v=20261212-1', html)
 
     def test_personal_radar_queries_are_explicitly_scoped_to_current_user(self):
         app = (ROOT / "site" / "app.js").read_text()
@@ -1985,8 +1980,8 @@ class FlightRadarRegressionTests(unittest.TestCase):
 
     def test_frontend_bumps_script_cache_after_markup_change(self):
         html = (ROOT / "site" / "index.html").read_text()
-        self.assertIn('app.js?v=20260821-1', html)
-        self.assertIn('styles.css?v=20260810-1', html)
+        self.assertIn('app.js?v=20261212-1', html)
+        self.assertIn('styles.css?v=20261212-1', html)
 
     def test_frontend_uses_bounded_owner_scoped_history_rpc(self):
         app = (ROOT / "site" / "app.js").read_text()

@@ -41,8 +41,14 @@ _QUERY_COUNT = 0
 
 
 def _number(value):
-    digits = re.sub(r"[^0-9]", "", value or "")
-    return int(digits) if digits else None
+    raw = re.sub(r"\s", "", value or "").strip(".,")
+    # Keep whole-PLN storage conservative. Never turn 1,299.50 into 129950.
+    cents = re.search(r"[.,](\d{1,2})$", raw)
+    if cents:
+        raw = raw[:cents.start()]
+    if not re.fullmatch(r"\d+|\d{1,3}(?:[.,]\d{3})+", raw):
+        return None
+    return int(re.sub(r"[.,]", "", raw)) + int(bool(cents and int(cents[1])))
 
 
 def parse_card_label(label):
@@ -58,6 +64,8 @@ def parse_card_label(label):
         text,
         re.I,
     )
+    if not price_match:
+        price_match = re.search(r"\bPLN\s*((?:\d{1,3}(?:[ ,.]\d{3})+|\d+)(?:[.,]\d{1,2})?)(?!\d)", text, re.I)
     duration_match = re.search(
         r"Total duration\s+(?:(\d+)\s*(?:hours|hour|hrs|hr))?"
         r"(?:\s*(\d+)\s*(?:minutes|minute|mins|min))?",
@@ -114,7 +122,6 @@ def _card_labels(page):
         '[aria-label*="Total duration"][aria-label*="PLN"]',
     )
     labels = []
-    transient_error = False
     seen = set()
 
     def add(locator):
@@ -188,11 +195,12 @@ def _wait_for_cards(page, timeout_ms=25000):
     """
     deadline = time.monotonic() + timeout_ms / 1000
     no_flight_markers = (
-        "no flights", "no available flights", "no matching flights",
+        "no flights found", "no available flights", "no matching flights",
         "couldn't find any flights", "could not find any flights",
         "no results returned",
     )
     labels = []
+    transient_error = False
     while time.monotonic() < deadline:
         labels = _card_labels(page)
         if labels:
@@ -205,8 +213,9 @@ def _wait_for_cards(page, timeout_ms=25000):
                     continue
                 return labels
         body = _visible_body_text(page)
-        transient_error = "no results returned" in body and any(marker in body for marker in (
-                "oops, something went wrong", "something went wrong", "reload"))
+        if any(marker in body for marker in ("unusual traffic", "not a robot", "captcha", "automated queries")):
+            raise BrowserBlockedError("Google wstrzymał automatyczne odczyty")
+        transient_error = "something went wrong" in body or ("no results returned" in body and "reload" in body)
         if not transient_error and any(marker in body for marker in no_flight_markers):
             raise BrowserNoFlightsError("Google nie znalazł lotów")
         page.wait_for_timeout(500)
@@ -216,7 +225,7 @@ def _wait_for_cards(page, timeout_ms=25000):
         if all("total price is unavailable" in label.lower() for label in labels):
             raise BrowserNoFlightsError("Google pokazuje wyłącznie połączenia bez dostępnej ceny")
         raise BrowserParseError("Niepełne karty Google po oczekiwaniu: %s" % labels[0][:320])
-    return []
+    raise BrowserParseError("Brak kart lotów na stronie po oczekiwaniu")
 
 
 def _consume_query_slot():
@@ -349,7 +358,9 @@ def _load_cards(page, url, returning=False):
     for attempt in range(3):
         try:
             _consume_query_slot()
-            page.goto(url, wait_until="domcontentloaded", timeout=45000)
+            response = page.goto(url, wait_until="domcontentloaded", timeout=45000)
+            if getattr(response, "status", None) in {403, 409, 429, 503}:
+                raise BrowserBlockedError("Google wstrzymał odczyt: HTTP %s" % response.status)
             _dismiss_consent(page)
             # Wait for the actual cards below; headings also appear on
             # incomplete/error shells and can otherwise waste another 25 s.
@@ -446,6 +457,11 @@ def _one_way_cards(url, cards):
     return verified
 
 
+def _endpoints(label):
+    match = re.search(r"\bLeaves (.+?) at .+? and arrives at (.+?) at ", label, re.I)
+    return tuple(s.strip().casefold() for s in match.groups()) if match else ()
+
+
 def fetch_rendered(url, return_date=None):
     """Return normalized one-way or fully verified round-trip cards."""
     page = _page()
@@ -458,7 +474,6 @@ def fetch_rendered(url, return_date=None):
 
     combined = []
     no_return_flights = False
-    return_attempts = 0
     return_parse_failures = 0
     for candidate_index, outbound in enumerate(_outbound_candidates(outbound_cards)):
         # Two complementary outbound choices provide airline variety.  A
@@ -467,23 +482,26 @@ def fetch_rendered(url, return_date=None):
             break
         # Reload the original list so every candidate is selected from a clean
         # state.  Exact accessible name avoids brittle CSS classes.
-        _load_cards(page, url)
+        if candidate_index:
+            _load_cards(page, url)
         try:
             if not _click_card(page, outbound["_label"]):
                 raise BrowserParseError("Nie znaleziono wybranej karty wylotowej Google")
+            heading_confirmed = True
             try:
                 page.get_by_role("heading", name="Returning flights", exact=True).wait_for(timeout=25000)
             except Exception:
-                # The heading is not stable across Google's UI variants. If
-                # the actual return cards are already present, accept them
-                # instead of turning a harmless copy change into a parse
-                # failure.
-                if not _wait_for_cards(page, timeout_ms=10000):
-                    raise BrowserParseError("Google nie wyrenderował kart powrotnych")
+                heading_confirmed = False
             return_url = page.url
-            return_attempts += 1
             inbound_cards = _load_cards(page, return_url, returning=True)
-        except BrowserBlockedError:
+            endpoints = _endpoints(outbound["_label"])
+            inbound_cards = [card for card in inbound_cards
+                             if card["_label"] != outbound["_label"] and
+                             ((_endpoints(card["_label"]) == endpoints[::-1]) if endpoints and
+                              _endpoints(card["_label"]) else heading_confirmed)]
+            if not inbound_cards:
+                raise BrowserParseError("Karty nie potwierdzają odwrotnego kierunku lotu")
+        except (BrowserBlockedError, BrowserCapacityError):
             raise
         except BrowserNoFlightsError:
             no_return_flights = True
@@ -492,23 +510,16 @@ def fetch_rendered(url, return_date=None):
             return_parse_failures += 1
             continue
         except Exception:
+            return_parse_failures += 1
             continue
         inbound_cards.sort(key=lambda item: (
             item["price_pln"] + max(0, item["duration_h"] - 24) * 350 + item["stops"] * 120,
             item["price_pln"], item["duration_h"],
         ))
-        for inbound in inbound_cards[:4]:
-            # Each click changes the return-results page. Reload it before the
-            # next candidate so the label is selected from a clean state and
-            # the saved URL belongs to this exact inbound option.
-            try:
-                _load_cards(page, return_url, returning=True)
-                clicked = _click_card(page, inbound["_label"])
-                exact_link = _selected_itinerary_link(page, return_url) if clicked else ""
-            except (BrowserBlockedError, BrowserCapacityError):
-                raise
-            except Exception:
-                continue
+        for inbound in inbound_cards:
+            # The confirmed return card carries the complete price. A
+            # checkout link is optional. Don't reload for each option or
+            # discard the fifth (possibly the only matching) return.
             airlines = outbound["airline_name"]
             if inbound["airline_name"].lower() not in airlines.lower():
                 airlines += " / " + inbound["airline_name"]
@@ -520,20 +531,17 @@ def fetch_rendered(url, return_date=None):
                 "departure": outbound["departure"],
                 "aircraft": "",
                 "round_trip_verified": True,
-                "purchase_link_verified": bool(exact_link),
+                "purchase_link_verified": False,
                 "outbound_duration_h": outbound["duration_h"],
                 "outbound_stops": outbound["stops"],
                 "return_duration_h": inbound["duration_h"],
                 "return_stops": inbound["stops"],
                 "return_departure": inbound["departure"],
-                "link": exact_link or return_url or url,
+                "link": return_url or url,
             })
     if not combined:
-        # Once Google has opened the returning-flight view, a missing exact
-        # itinerary is a valid empty result for this date pair—not evidence
-        # that Google's whole response format is broken. Treat all such
-        # cases alike so one unavailable return leg cannot poison the scan.
-        if return_attempts > 0 or no_return_flights:
+        # A positively empty return list is not the same as a failed read.
+        if no_return_flights and not return_parse_failures:
             raise BrowserNoFlightsError("Google nie znalazł potwierdzonego lotu powrotnego")
         raise BrowserParseError("Nie udało się potwierdzić odcinka powrotnego w Google")
     return combined

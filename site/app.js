@@ -8,6 +8,7 @@
     return;
   }
   const cfg = window.ASIA_RADAR_CONFIG || {};
+  let radarSection = "alerts", queuedOfferReset = false;
   const $ = id => document.getElementById(id);
   const esc = value => String(value ?? "").replace(/[&<>'"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","'":"&#39;","\"":"&quot;"}[c]));
   const safeHref = value => /^https?:\/\//i.test(String(value || "")) ? esc(value) : "#";
@@ -192,6 +193,11 @@
       // getSession() above already rendered the initial state. Ignoring the
       // subscription's duplicate initial event prevents two overlapping loads.
       if (event === "INITIAL_SESSION") return;
+      if (user?.id !== session?.user?.id) {
+        window.FlightCharters.clear(); radarSection = "alerts";
+        offers = []; monitors = []; priceHistory = {}; profile = null;
+        ["offerList","monitorList","userList","scanStatus","scanHistory","statusStrip"].forEach(id => $(id).replaceChildren());
+      }
       user = session?.user || null;
       loadApp().catch(err => message(err.message));
     });
@@ -216,6 +222,8 @@
     $("adminTab").onclick = () => showAppTab("admin");
     $("alertsSectionTab").onclick = () => focusRadarSection("alerts");
     $("monitorsSectionTab").onclick = () => focusRadarSection("monitors");
+    $("chartersSectionTab").onclick = () => focusRadarSection("charters");
+    focusRadarSection(radarSection, false);
     showAppTab("radar");
     await syncTelegramConnection();
     await loadMonitors();
@@ -232,6 +240,7 @@
   }
 
   function renderBlocked() {
+    window.FlightCharters.clear(); focusRadarSection("alerts", false);
     const suspended = profile?.status === "suspended";
     const inviteError = profile?.invite_error ? `<span class="status-suspended">${esc(profile.invite_error)}</span>` : "";
     $("statusStrip").innerHTML = `<strong>${suspended ? "⛔ Konto zawieszone" : "⏳ Konto oczekuje na aktywację"}</strong><span>${suspended ? "Skontaktuj się z administratorem." : "Poproś administratora o zaproszenie lub sprawdź, czy użyłeś właściwego linku."}</span>${inviteError}`;
@@ -246,11 +255,16 @@
     $("adminTab").classList.toggle("active", adminVisible);
   }
 
-  function focusRadarSection(section) {
-    const sectionId = section === "monitors" ? "monitorsSection" : "alertsSection";
-    document.getElementById(sectionId)?.scrollIntoView({ behavior: "smooth", block: "start" });
-    $("alertsSectionTab").classList.toggle("active", section !== "monitors");
-    $("monitorsSectionTab").classList.toggle("active", section === "monitors");
+  function focusRadarSection(section, load = true) {
+    radarSection = section;
+    for (const id of ["alerts", "monitors", "charters"]) {
+      const tab = $(id + "SectionTab");
+      tab.classList.toggle("active", id === section);
+      if (id === section) tab.setAttribute("aria-current", "page"); else tab.removeAttribute("aria-current");
+      show(id + "Section", id === section);
+    }
+    show("statusStrip", section !== "charters");
+    if (load && section === "charters") window.FlightCharters.open(client, monitors, airportLabel);
   }
 
   async function loadMonitors() {
@@ -407,7 +421,8 @@
     // on the schema cache/RLS state it can return the match while leaving the
     // related offer as null. Fetch the two tables explicitly and join in the
     // browser using the guaranteed foreign key.
-    if (offersLoading) return;
+    if (offersLoading) { if (reset) queuedOfferReset = true; return; }
+    const requestOwner = user?.id;
     offersLoading = true;
     const button = $("loadMoreOffersButton");
     button.disabled = true;
@@ -434,6 +449,7 @@
         p_sort: displaySort,
         p_airport_codes: airportCodes,
       });
+      if (user?.id !== requestOwner || queuedOfferReset) return;
       if (!current.error) {
         const page = (current.data || []).map(row => ({
           id: row.match_id,
@@ -472,6 +488,7 @@
         if (offerIds.length) {
           let { data: historyRows, error: historyError } = await client.rpc("offer_price_history_for_user", { p_offer_ids: offerIds });
           if (historyError) ({ data: historyRows, error: historyError } = await client.from("offer_price_history").select("offer_id,price_pln,observed_at").in("offer_id", offerIds).order("observed_at", { ascending: false }).limit(600));
+          if (user?.id !== requestOwner || queuedOfferReset) return;
           if (!historyError) for (const row of historyRows || []) (priceHistory[row.offer_id] ||= []).push(row);
         }
         offers = reset ? page : [...offers, ...page];
@@ -517,8 +534,10 @@
         // rolling out. The RPC keeps at most 30 rows per offer, unlike the
         // old global limit which favored the most frequently changing fares.
         if (historyError) ({ data: historyRows, error: historyError } = await client.from("offer_price_history").select("offer_id,price_pln,observed_at").in("offer_id", offerIds).order("observed_at", { ascending: false }).limit(600));
+        if (user?.id !== requestOwner || queuedOfferReset) return;
         if (!historyError) for (const row of historyRows || []) (priceHistory[row.offer_id] ||= []).push(row);
       }
+      if (user?.id !== requestOwner || queuedOfferReset) return;
       const byId = new Map(offerRows.map(offer => [offer.id, offer]));
       const page = matchRows.map(match => ({ ...match, flight_offers: byId.get(match.offer_id) || null }));
       offers = reset ? page : [...offers, ...page];
@@ -532,6 +551,10 @@
     } finally {
       offersLoading = false;
       button.disabled = false;
+      if (queuedOfferReset) {
+        queuedOfferReset = false;
+        if (user && profile?.status === "active") await loadOffers(true);
+      }
     }
   }
   function scheduleOffersReload() {
@@ -567,7 +590,7 @@
       return new Date(b.updated_at || 0) - new Date(a.updated_at || 0);
     });
     $("offerCount").textContent = offers.length ? `Pokazano ${filtered.length} z ${offers.length}` : "";
-    $("offerList").innerHTML = filtered.length ? filtered.map(renderOffer).join("") : `<div class="empty">${offers.length ? "Brak ofert mieszczących się w budżecie i pozostałych filtrach." : "Brak dopasowanych ofert. Skaner uzupełni je po uruchomieniu własnego monitoringu."}</div>`;
+    $("offerList").innerHTML = filtered.length ? filtered.map(renderOffer).join("") : `<div class="empty">${!monitors.length ? "Nie masz jeszcze monitora. W zakładce Moje monitory wybierz + Nowy." : "Nie ma ofert dla tych filtrów widoku. W Moich monitorach sprawdzisz, ile tras skaner już sprawdził."}</div>`;
     document.querySelectorAll("[data-feedback]").forEach(btn => btn.onclick = () => sendFeedback(btn.dataset.feedback, btn.dataset.match));
   }
   // An old timestamp alone is not proof that a fare disappeared: the shared
@@ -600,7 +623,7 @@
     const journeyRows = isVerifiedRoundTrip
       ? `<div class="offer-info-row"><span>Wylot</span><strong>${esc(leg(raw.outbound_duration_h))} · ${esc(stops(raw.outbound_stops))}</strong></div><div class="offer-info-row"><span>Powrót</span><strong>${esc(leg(raw.return_duration_h))} · ${esc(stops(raw.return_stops))}</strong></div>`
       : `<div class="offer-info-row"><span>Podróż</span><strong>${esc(leg(o.duration_minutes ? Number(o.duration_minutes) / 60 : null))} · ${esc(stops(o.stops))}</strong></div>`;
-    return `<article class="offer-card"><div class="offer-card-head"><div class="offer-card-title"><div class="stars" aria-label="Ocena: ${m.stars || 1} na 5">${"⭐".repeat(m.stars || 1)}</div><div class="route">${esc(routeName(o.route))}</div></div><div class="price">${Number(o.price_pln || 0).toLocaleString("pl-PL")} PLN</div></div><div class="offer-info"><div class="offer-info-row"><span>Linia</span><strong>${esc(o.airline_name || "—")}</strong></div><div class="offer-info-row"><span>Klasa</span><strong>${esc(CABINS[o.cabin] || o.cabin || "—")}</strong></div><div class="offer-info-row offer-info-wide"><span>Termin</span><strong>${esc(dates)}</strong></div>${journeyRows}<div class="offer-info-row"><span>Samolot</span><strong>${o.aircraft ? `🛫 ${esc(o.aircraft)}` : "—"}</strong></div><div class="offer-info-row"><span>Źródło</span><strong>${esc(o.source || "—")}</strong></div></div>${tags ? `<div class="tags">${tags}</div>` : ""}${renderPriceHistory(o)}<div class="card-actions"><button data-feedback="buy" data-match="${m.id}">👍 Kupiłbym</button><button data-feedback="expensive" data-match="${m.id}">💸 Za drogo</button><button data-feedback="skip" data-match="${m.id}">🙅 Nie</button></div><a href="${safeHref(o.link)}" target="_blank" rel="noopener noreferrer">Otwórz ofertę →</a></article>`;
+    return `<article class="offer-card"><div class="offer-card-head"><div class="offer-card-title"><div class="stars" aria-label="Ocena: ${m.stars || 1} na 5">${"⭐".repeat(m.stars || 1)}</div><div class="route">${esc(routeName(o.route))}</div></div><div class="price">${Number(o.price_pln || 0).toLocaleString("pl-PL")} PLN</div></div><div class="offer-info"><div class="offer-info-row"><span>Linia</span><strong>${esc(o.airline_name || "—")}</strong></div><div class="offer-info-row"><span>Klasa</span><strong>${esc(CABINS[o.cabin] || o.cabin || "—")}</strong></div><div class="offer-info-row offer-info-wide"><span>Termin</span><strong>${esc(dates)}</strong></div>${journeyRows}<div class="offer-info-row"><span>Samolot</span><strong>${o.aircraft ? `🛫 ${esc(o.aircraft)}` : "—"}</strong></div><div class="offer-info-row"><span>Źródło</span><strong>${esc(o.source || "—")}</strong></div></div>${tags ? `<div class="tags">${tags}</div>` : ""}${renderPriceHistory(o)}<div class="card-actions"><button data-feedback="buy" data-match="${m.id}">👍 Kupiłbym</button><button data-feedback="expensive" data-match="${m.id}">💸 Za drogo</button><button data-feedback="skip" data-match="${m.id}">🙅 Nie</button></div><a href="${safeHref(o.link)}" target="_blank" rel="noopener noreferrer">${String(o.source || "").includes("Google") && !raw.purchase_link_verified ? "Sprawdź cenę w Google Flights" : "Otwórz ofertę"} →</a></article>`;
   }
   async function sendFeedback(verdict, matchId) { const { error } = await client.from("feedback").upsert({ user_id: user.id, match_id: matchId, verdict }, { onConflict: "user_id,match_id" }); if (error) { alert(error.message); return; } const updated = await client.from("user_matches").update({ feedback: verdict }).eq("id", matchId).eq("user_id", user.id); if (updated.error) { alert(updated.error.message); return; } const label = { buy: "Kupiłbym", expensive: "Za drogo", skip: "Pominięto" }[verdict] || verdict; alert(`Zapisano: ${label}`); }
   async function signInWithTelegram() {
@@ -671,7 +694,7 @@
     if (error) { $("scanStatus").textContent = "Brak danych o skanach."; return null; }
     const rows = data || [], latest = rows[0];
     const coverage = row => row.coverage_percent == null ? "" : ` · pokrycie: ${Number(row.coverage_percent).toLocaleString("pl-PL", { maximumFractionDigits: 2 })}%`;
-    const queue = row => row.due_count == null ? "" : ` · zapytania: ${row.selected_count || 0}/${row.due_count || 0} · pozycje kolejki: ${row.due_item_count == null ? "—" : `${row.due_item_count}/${row.total_queue_count || 0}`}`;
+    const queue = row => row.due_count == null ? "" : ` · zaplanowano: ${row.selected_count || 0}/${row.due_count || 0} · pozycje kolejki: ${row.due_item_count == null ? "—" : `${row.due_item_count}/${row.total_queue_count || 0}`}`;
     const lastScanTime = latest ? new Date(latest.finished_at || latest.started_at || 0).getTime() : 0;
     const scanOverdue = lastScanTime > 0 && Date.now() - lastScanTime > 8 * 60 * 60 * 1000;
     const healthWarning = scanOverdue ? `<div class="scan-health-warning">⚠️ Automatyczne skany nie wykonały się od ponad 8 godzin. Sprawdź GitHub Actions lub uruchom skan ręcznie.</div>` : "";
@@ -731,5 +754,5 @@
     const copyButton = $("inviteOutput").querySelector("[data-copy-invite]");
     copyButton.onclick = () => copyInviteLink(link, copyButton);
   }
-  init().catch(err => { if (configReady) { show("authView"); message(`Nie udało się uruchomić panelu: ${err.message}`); } });
+  init().catch(err => { if (!configReady) return; if (user) { show("authView", false); show("appView"); $("statusStrip").textContent = "Nie udało się odczytać panelu. Odśwież stronę, aby spróbować ponownie."; } else { show("authView"); message(`Nie udało się uruchomić panelu: ${err.message}`); } });
 })();

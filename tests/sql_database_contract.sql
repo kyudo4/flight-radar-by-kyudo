@@ -27,6 +27,7 @@ create table public.monitors (
   id uuid primary key,
   user_id uuid not null references public.profiles(id) on delete cascade,
   status text not null default 'active',
+  queue_generation bigint not null default 0,
   filters jsonb not null default '{}'::jsonb,
   updated_at timestamptz not null default now()
 );
@@ -118,6 +119,7 @@ create unique index monitor_scan_items_round_trip_key
 \ir ../supabase/migrations/20260802000800_atomic_scan_queue.sql
 \ir ../supabase/migrations/20260803000100_final_audit_hardening.sql
 \ir ../supabase/migrations/20260810000100_offer_city_code_search.sql
+\ir ../supabase/migrations/20261212000100_charter_boards.sql
 
 insert into public.profiles(id) values ('00000000-0000-0000-0000-000000000001');
 insert into public.monitors(id, user_id, filters) values (
@@ -125,6 +127,43 @@ insert into public.monitors(id, user_id, filters) values (
   '00000000-0000-0000-0000-000000000001',
   '{"budget_pln": 5000}'
 );
+
+-- Verify charter reads with authenticated privileges, not as the table owner.
+begin;
+create or replace function auth.uid() returns uuid language sql stable as $$
+  select current_setting('test.charter_uid')::uuid
+$$;
+grant usage on schema auth to authenticated;
+grant select on public.monitors, public.profiles to authenticated;
+insert into public.monitor_charters values
+ ('10000000-0000-0000-0000-000000000001',0,now(),false,'[]');
+insert into public.charter_catalog values (1,now(),'[]');
+set local role authenticated;
+set local test.charter_uid = '00000000-0000-0000-0000-000000000001';
+do $$ begin
+  if (select count(*) from public.monitor_charters) <> 1 or (select count(*) from public.charter_catalog) <> 1
+  then raise exception 'current charter batch hidden from its owner'; end if;
+  if has_table_privilege('authenticated','public.monitor_charters','INSERT') or
+     has_table_privilege('anon','public.charter_catalog','SELECT')
+  then raise exception 'unexpected charter table privileges'; end if;
+end $$;
+reset role;
+insert into public.profiles(id) values ('00000000-0000-0000-0000-000000000002');
+set local role authenticated;
+set local test.charter_uid = '00000000-0000-0000-0000-000000000002';
+do $$ begin
+  if exists(select from public.monitor_charters) then raise exception 'foreign monitor visible'; end if;
+end $$;
+reset role;
+update public.monitors set queue_generation=1;
+update public.charter_catalog set checked_at=now()-interval '13 hours';
+set local role authenticated;
+set local test.charter_uid = '00000000-0000-0000-0000-000000000001';
+do $$ begin
+  if exists(select from public.monitor_charters) or exists(select from public.charter_catalog)
+  then raise exception 'stale catalog or old monitor settings visible'; end if;
+end $$;
+rollback;
 
 -- Queue reconciliation can be repeated and replaces stale combinations
 -- without unique-key conflicts.

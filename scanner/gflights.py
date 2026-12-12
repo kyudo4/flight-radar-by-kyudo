@@ -46,6 +46,10 @@ class SourceParseError(RuntimeError):
     """Google odpowiedział, ale format nie zawierał czytelnych danych."""
 
 
+class RenderedReadExhausted(SourceParseError):
+    """The browser has already spent its own retry budget on this query."""
+
+
 class SourceCapacityError(RuntimeError):
     """Bezpieczny limit cięższego, renderowanego odczytu został wykorzystany."""
 
@@ -169,7 +173,7 @@ def fetch_gf(origin, dest, date, seat="business", return_date=None, timeout=35):
         return _fetch_rendered(url, return_date)
     try:
         return _fetch_server(origin, dest, date, seat, return_date, timeout)
-    except (BlockedError, SourceParseError) as lightweight_error:
+    except SourceParseError as lightweight_error:
         if os.environ.get("GOOGLE_BROWSER_FALLBACK", "true").lower() == "false":
             raise
         return _fetch_rendered(url, return_date, lightweight_error)
@@ -186,10 +190,11 @@ def _fetch_rendered(url, return_date, lightweight_error="Odczyt renderowany Goog
     except google_browser.BrowserNoFlightsError:
         return None, []
     except google_browser.BrowserParseError as exc:
-        raise SourceParseError("%s; odczyt renderowany: %s" % (str(lightweight_error), str(exc))) from exc
+        raise RenderedReadExhausted("%s: %s" % (lightweight_error, exc)) from exc
     flights = []
     for flight in rendered:
         normalized = dict(flight)
+        normalized["rendered_card"] = True
         normalized["airline"] = airline_code(normalized.get("airline_name", ""))
         normalized["link"] = normalized.get("link") or url
         normalized["purchase_link_verified"] = bool(normalized.get("purchase_link_verified", False))

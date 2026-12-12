@@ -16,7 +16,26 @@ jej stanu, tokenów Telegrama ani historii alertów.
   cogodzinny retry zaległych pozycji po błędach źródła;
 - `.github/workflows/telegram-feedback.yml` — cogodzinny health-check i awaryjny odbiór reakcji z Telegrama;
 - Google Flights — wspólny kolektor z kontrolowanym limitem zapytań i retry dla przejściowych błędów;
-- RSS źródeł promocyjnych — Secret Flying, Fly4Free, LoyaltyLobby, OMAAT, Travel Dealz, View From The Wing, FlyerTalk i Reddit;
+- RSS źródeł promocyjnych — Secret Flying, Fly4Free, LoyaltyLobby, OMAAT, Travel Dealz, View From The Wing i FlyerTalk;
+
+### Publiczne czartery i dalszy lot
+
+Zakładka **Czartery** oddziela inspiracje („od”, za osobę w obie strony) od konkretnych
+biletów w jedną stronę. Niezależny skan cztery razy na dobę czyta publiczny katalog Rainbow
+i najwyżej osiem potrzebnych stron kierunków; nie wywołuje API rezerwacji ani nie zakłada kont.
+Powtarzające się odczyty są współdzielone między monitorami. Jedynym źródłem czarterowym
+w tym wydaniu jest Rainbow.
+
+Dla aktywnego monitora w jedną stronę z Economy skaner szuka osobno wycenionego czarteru
+dla jednej osoby. Sprawdza trasę, dzień, cenę, czas i wykluczone linie.
+Dla wybranych lotnisk (m.in. Bangkok → Phuket) sprawdza dodatkowo do czterech tras/dni
+dalszego lotu w Google na przebieg. Wymaga tego samego lotniska i 4–24 h na samodzielną
+przesiadkę; budżet, czas od startu do celu i limit przesiadek dotyczą całej propozycji.
+Bez potwierdzonego dolotu pokazuje wyłącznie koszt pierwszego biletu i link do szukania drugiego.
+Publiczna lista biura nie gwarantuje klasy taryfy ani nie rezerwuje miejsc. Dlatego czartery
+są osobnymi propozycjami na stronie i nie uruchamiają Telegramu jako potwierdzone alerty.
+Przechowywany jest ostatni katalog i jeden wynik dla danego monitora; po 12 h bez nowego
+potwierdzenia, po zmianie filtrów lub zawieszeniu monitora wynik przestaje być dostępny.
 - Telegram Login — jedyne logowanie i jednocześnie kanał alertów. Panel korzysta
   z podpisanego `id_token`, a funkcja `supabase/functions/telegram-auth` weryfikuje
   go po stronie serwera i dopiero wtedy tworzy sesję Supabase.
@@ -191,7 +210,8 @@ Opóźnienie między zapytaniami pozostaje włączone. Wartości można zmienić
 `GOOGLE_REQUEST_DELAY_SECONDS`.
 
 Odpowiedź Google `409` jest traktowana jak blokada już przy pierwszym żądaniu.
-Przejściowy błąd parsera pojedynczej trasy dostaje jedną dodatkową próbę, a pozycja
+Przejściowy błąd lekkiego parsera pojedynczej trasy dostaje jedną dodatkową próbę.
+Po wyczerpaniu prób samej przeglądarki skaner nie uruchamia już drugiej serii, a pozycja
 wraca do cogodzinnego retry. Jeżeli część tras przejdzie, przebieg kończy się
 statusem `partial`, zapisuje pokrycie kolejki, liczbę błędów i liczbę odłożonych pozycji
 oraz kończy workflow poprawnie, ponieważ pozostałe pozycje są bezpiecznie zachowane

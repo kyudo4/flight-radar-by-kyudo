@@ -542,7 +542,7 @@ def fetch_task(task):
     for attempt in range(FETCH_RETRIES):
         try:
             return gflights.fetch_gf(task["origin"], task["dest"], task["date"], seat=task["cabin"], return_date=task.get("return_date"))
-        except gflights.BlockedError:
+        except (gflights.BlockedError, gflights.RenderedReadExhausted):
             raise
         except (gflights.SourceParseError, urllib.error.URLError, TimeoutError, OSError) as exc:
             last_error = exc
@@ -796,7 +796,7 @@ def verified_candidate(flight, task, verification_cache):
             ) from exc
     for candidate in verification_cache[key]:
         if same_verified_offer(candidate, flight):
-            return {**flight, **candidate, "purchase_link_verified": True}
+            return {**flight, **candidate, "purchase_link_verified": purchase_link_verified(candidate)}
     return flight
 
 
@@ -808,6 +808,10 @@ def recover_rendered_quality_candidate(flight, task, filters, verification_cache
     limit.  Only budget-fitting Google results are eligible for this recovery;
     excluded airlines are never reintroduced by a browser retry.
     """
+    if flight.get("rendered_card"):
+        # A visible card already supplied these times/stops. Reading the
+        # same page again cannot make this particular flight fit the monitor.
+        return None
     if budget_ok(flight, filters):
         airline_text = (flight.get("airline_name") or "").lower()
         excluded = [str(value).lower() for value in filters.get("excluded_airlines", [])]
@@ -1225,14 +1229,14 @@ def alert_text(offer, stars, match_id):
             return "%d przesiadki" % count
         return "%d przesiadek" % count
 
-    duration = offer.get("duration_minutes") or 0
+    duration = offer.get("duration_minutes")
     raw = offer.get("raw") if isinstance(offer.get("raw"), dict) else {}
     route = html.escape(route_label(offer.get("route", "")), quote=True)
-    cabin = html.escape(str(offer.get("cabin", "")), quote=True)
+    cabin = html.escape(str(offer.get("cabin") or "").replace("_", " ").replace("-", " ").title(), quote=True)
     airline = html.escape(str(offer.get("airline_name", "")), quote=True)
-    aircraft = html.escape(str(offer.get("aircraft", "")), quote=True)
+    aircraft = html.escape(str(offer.get("aircraft") or ""), quote=True)
     travel_date = html.escape(str(offer.get("travel_date", "")), quote=True)
-    return_date = html.escape(str(offer.get("return_date", "")), quote=True)
+    return_date = html.escape(str(offer.get("return_date") or ""), quote=True)
     link = str(offer.get("link", "")) if str(offer.get("link", "")).lower().startswith(("http://", "https://")) else ""
     tags = [str(tag) for tag in (offer.get("tags") or []) if str(tag).strip()]
     tag_line = "\n🏷 " + html.escape(" · ".join(tags), quote=True) if tags else ""
@@ -1555,6 +1559,7 @@ def run_reserved_scan():
     executed_count = 0
     source_errors_in_row, source_error_routes = reset_source_error_streak()
     successful_google_tasks = 0
+    completed_tasks = 0
     failed_google_tasks = 0
     source_degraded = False
     source_capacity_reached = False
@@ -1671,6 +1676,7 @@ def run_reserved_scan():
                     # hard Google blocks still use the separate break above.
             else:
                 api("PATCH", "monitor_scan_items", body={"last_scanned_at": now.isoformat() + "Z", "next_scan_at": (now + timedelta(hours=SCAN_INTERVAL_HOURS)).isoformat() + "Z"}, params={"id": "in.(%s)" % ",".join(task["item_ids"])})
+                completed_tasks += 1
             if executed_count % PROGRESS_UPDATE_EVERY == 0:
                 update_scan_progress(run["id"], executed_count, offers_count)
                 log("Postęp skanu: wykonano %d/%d zaplanowanych zapytań, udane: %d, błędy źródła: %d, oferty: %d" % (
@@ -1724,7 +1730,8 @@ def run_reserved_scan():
         # A failed/partial source response must preserve the previous offer
         # state; otherwise one Google outage hides all prices from the default
         # current-price view before we know whether the source is healthy.
-        if can_mark_stale_after_scan(
+        if (not TARGET_MONITOR_NAME and queue_summary.get("total_queue_count") == len(all_due_items)
+                and can_mark_stale_after_scan(
             selected_tasks=len(tasks), total_tasks=len(all_tasks),
             executed_tasks=executed_count,
             successful_google_tasks=successful_google_tasks,
@@ -1734,13 +1741,13 @@ def run_reserved_scan():
             runtime_limit_reached=runtime_limit_reached,
             sync_errors=sync_errors,
             task_errors=task_errors,
-        ):
+        )):
             mark_stale_offers()
         due_count = len(all_tasks)
         selected_count = len(tasks)
-        failed_count = failed_google_tasks + len(sync_errors)
-        deferred_count = max(0, due_count - successful_google_tasks)
-        coverage_percent = round((successful_google_tasks / due_count) * 100, 2) if due_count else 100.00
+        failed_count = failed_google_tasks + (successful_google_tasks - completed_tasks) + len(sync_errors)
+        deferred_count = max(0, due_count - completed_tasks)
+        coverage_percent = round((completed_tasks / due_count) * 100, 2) if due_count else 100.00
         api("PATCH", "scan_runs", body={
             "finished_at": datetime.utcnow().isoformat() + "Z",
             "query_count": executed_count,
