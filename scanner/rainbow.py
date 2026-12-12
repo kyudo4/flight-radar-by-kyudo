@@ -120,13 +120,21 @@ def departures(html, board, today):
                     continue  # no purchasable fare shown
                 if not _money(price) or field("CenaRazem") != price:
                     raise ValueError("Niejednoznaczna cena biletu")
-                hours, mins = map(int, field("CzasLotu").split(":"))
+                duration_text, number = field("CzasLotu"), field("NumerLotu")
+                dep_time, arr_time = stop("Wylot", "Godzina"), stop("Przylot", "Godzina")
+                # The public boards mix actual flights with future dates on
+                # which a price is advertised but no timetable is published.
+                # Such dates are not individual flights and do not invalidate
+                # other, scheduled tickets on the same board.
+                if not any((duration_text, number, dep_time, arr_time)):
+                    continue
+                hours, mins = map(int, duration_text.split(":"))
                 duration = hours * 60 + mins
                 if not (0 <= mins < 60 and 0 < duration <= 48 * 60):
                     raise ValueError("Nieznany czas lotu")
-                dep = datetime.combine(day, datetime.strptime(stop("Wylot", "Godzina"), "%H:%M").time(), WARSAW)
-                arrival_time = datetime.strptime(stop("Przylot", "Godzina"), "%H:%M").strftime("%H:%M")
-                carrier, number = field("NazwaPrzewoznika"), field("NumerLotu")
+                dep = datetime.combine(day, datetime.strptime(dep_time, "%H:%M").time(), WARSAW)
+                arrival_time = datetime.strptime(arr_time, "%H:%M").strftime("%H:%M")
+                carrier = field("NazwaPrzewoznika")
                 if not isinstance(carrier, str) or not carrier.strip() or not isinstance(number, str) or not number.strip():
                     raise ValueError("Nieznany rejs")
                 key = (origin, dest, dep, number)

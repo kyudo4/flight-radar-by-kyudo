@@ -20,7 +20,8 @@ F = {"origins":["WAW"], "destinations":["HKT"], "from":"2027-01-30", "to":"2027-
      "cabins":["ECONOMY"], "budget_pln":1900, "max_stops":1, "max_duration_h":17}
 
 
-def snapshot(*, one_way=True, people=None, price=1300, total=1300, min_price=1, direction="BKK"):
+def snapshot(*, one_way=True, people=None, price=1300, total=1300, min_price=1, direction="BKK",
+             timetable_pending=False, include_scheduled=True):
     # Minimal replica of the reference-table encoding used in the public HTML.
     vals = []
     def put(x):
@@ -33,7 +34,11 @@ def snapshot(*, one_way=True, people=None, price=1300, total=1300, min_price=1, 
     leg = put({"Wylot":start, "Przylot":end, "CzasLotu":put("10:5"), "Cena":put(price),
                "CenaRazem":put(total), "Pakiety":put([put("ticket")]), "NazwaPrzewoznika":put("LOT"),
                "KodPrzewoznikaIata":put("LO"), "NumerLotu":put("LO6515")})
-    group = obj(Data="2027-01-30", Cena=min_price, Bilety=[leg])
+    tickets = [leg] if include_scheduled else []
+    if timetable_pending:
+        tickets.append(put({**vals[leg], "CzasLotu":put(None), "NumerLotu":put(""),
+                            "Wylot":obj(Iata="WAW", Godzina=""), "Przylot":obj(Iata=direction, Godzina="")}))
+    group = obj(Data="2027-01-30", Cena=min_price, Bilety=tickets)
     obj(wyloty=[group], przyloty=[])
     return '<script id="__NUXT_DATA__" type="application/json">'+json.dumps(vals)+'</script>'
 
@@ -60,6 +65,12 @@ class PublicCharterTest(unittest.TestCase):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 rainbow.departures(snapshot(**kwargs), BOARD, NOW.date())
         self.assertEqual(rainbow.departures(snapshot(), BOARD, date(2027,2,1)), [])
+
+    def test_an_unpublished_timetable_does_not_hide_other_flights_on_the_same_board(self):
+        flights = rainbow.departures(snapshot(timetable_pending=True), BOARD, NOW.date())
+        self.assertEqual([(leg["number"],leg["price"]) for leg in flights], [("LO6515",1300)])
+        self.assertEqual(rainbow.departures(snapshot(timetable_pending=True, include_scheduled=False),
+                                            BOARD, NOW.date()), [])
 
     def test_overnight_transfer_two_tickets_total_time_and_price(self):
         leg = ticket()
