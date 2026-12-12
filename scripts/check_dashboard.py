@@ -1,5 +1,6 @@
 """Exercise the actual dashboard on a narrow phone and desktop, offline."""
 from pathlib import Path
+from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
 from playwright.sync_api import sync_playwright, expect
@@ -14,7 +15,11 @@ window.supabase={createClient(){return {
     const data={profiles:{status:"active",role:"user"},monitors:[{id:"m",name:"Tajlandia",
       status:"active",filters:{origins:["WAW"],destinations:["HKT"],from:"2027-01-30",to:"2027-01-30",
       cabins:["ECONOMY"],max_stops:1,budget_pln:2000}}],
-      charter_catalog:{destinations:[{destination:"BKK",from_pln:800,link:"https://r.pl/bilety-czarterowe"}]},
+      charter_catalog:{destinations:[{destination:"BKK",from_pln:800,link:"https://r.pl/bilety-czarterowe",examples:[
+        {origin:"KTW",destination:"BKK",depart_at:"2026-12-19T13:45:00+01:00",price:610,minutes:600,
+         airline:"Example",number:"EX12",link:"https://r.pl/bilety-czarterowe/tajlandia/bangkok"},
+        {origin:"WAW",destination:"BKK",depart_at:"2026-12-01T10:00:00+01:00",price:109,minutes:600,
+         airline:"Example",number:"EX11",link:"https://r.pl/bilety-czarterowe/tajlandia/bangkok"}]}]},
       monitor_charters:{checked_at:"2026-12-12T10:00:00Z",items:[{kind:"lead",destination:"HKT",
         leg:{origin:"WAW",destination:"BKK",depart_at:"2027-01-30T18:00:00+01:00",price:1300,number:"LO1",
         airline:"LOT",link:"https://r.pl/bilety-czarterowe"},onward_link:"https://www.google.com/travel/flights"}]}};
@@ -36,6 +41,7 @@ def run():
             b = p.chromium.launch(headless=True)
         for width in (360, 1280):
             page = b.new_page(viewport={"width":width,"height":800})
+            page.clock.set_fixed_time(datetime(2026,12,12,12,tzinfo=timezone.utc))
             errors=[]
             page.on("pageerror", lambda err: errors.append(str(err)))
             def serve(route):
@@ -65,7 +71,12 @@ def run():
             expect(page.locator("#charterList")).to_contain_text("cena całości nieznana")
             expect(page.get_by_text("Poszukaj dalszego lotu ↗")).to_have_attribute("href","https://www.google.com/travel/flights")
             page.locator("#charterIdeas summary").click()
+            expect(page.locator("#charterExamples article")).to_have_count(1)
+            expect(page.locator("#charterExamples")).to_contain_text("610 zł za osobę")
+            expect(page.locator("#charterExamples")).to_contain_text("19.12.2026, 13:45")
             expect(page.locator("#charterCatalog")).to_contain_text("800")
+            page.locator("#charterSearch").fill("zzz")
+            expect(page.locator("#charterCatalog")).to_contain_text("Brak takiego kierunku")
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             assert not errors, errors
             page.close()

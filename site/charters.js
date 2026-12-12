@@ -28,7 +28,7 @@ window.FlightCharters = (() => {
       el("strong", row.kind === "lead" ? `${pln(leg.price)} za czarter · cena całości nieznana` :
         `${pln(row.price)} za osobę${onward ? " łącznie" : ""} · ${duration(row.minutes)}`),
       el("p", `Czarter: ${airport(leg.origin)} → ${airport(leg.destination)} · ${localTime(leg.depart_at)} · ${leg.airline} ${leg.number} · ${pln(leg.price)}`));
-    actions.append(link("Sprawdź czarter w Rainbow ↗", leg.link, "r.pl"));
+    actions.append(link("Otwórz listę Rainbow i wybierz ten rejs ↗", leg.link, "r.pl"));
     if (onward) {
       box.append(el("p", `Na przesiadkę: ${duration(row.wait_minutes)} na lotnisku ${leg.destination}`),
         el("p", `Dalszy lot: ${airport(onward.origin)} → ${airport(onward.destination)} · ${localTime(onward.depart_at)} · ${onward.airline} · ${pln(onward.price)}`),
@@ -43,7 +43,9 @@ window.FlightCharters = (() => {
   let serial = 0;
   function clear() {
     serial++;
-    for (const id of ["charterList","charterCatalog","charterMonitor","charterState"]) $(id).replaceChildren();
+    $("charterSearch").value = "";
+    $("charterSearch").oninput = null;
+    for (const id of ["charterList","charterCatalog","charterMonitor","charterState","charterExamples"]) $(id).replaceChildren();
   }
   async function open(client, monitors, airport) {
     const select = $("charterMonitor"), saved = select.value;
@@ -56,7 +58,8 @@ window.FlightCharters = (() => {
     const load = async () => {
       const req = ++serial, id = select.value;
       $("charterState").textContent = "Pobieram aktualny odczyt…";
-      $("charterList").replaceChildren(); $("charterCatalog").replaceChildren();
+      $("charterList").replaceChildren(); $("charterCatalog").replaceChildren(); $("charterExamples").replaceChildren();
+      $("charterSearch").oninput = null;
       try {
         const [catalog, mine] = await Promise.all([
           client.from("charter_catalog").select("checked_at,destinations").eq("id",1).maybeSingle(),
@@ -64,18 +67,27 @@ window.FlightCharters = (() => {
         ]);
         if (serial !== req) return;
         const entries = catalog.data?.destinations || [];
-        $("charterCatalog").replaceChildren(...entries.slice(0,12).map(x =>
-          link(`${airport(x.destination)} · od ${pln(x.from_pln)}`, x.link, "r.pl")));
-        if (!entries.length) $("charterCatalog").textContent = catalog.error ? "Nie udało się odczytać katalogu." : "Brak świeżego odczytu katalogu.";
+        const freshFlight = leg => Date.parse(leg.depart_at) > Date.now();
+        const examples = entries.flatMap(x => x.examples || []).filter(freshFlight).sort((a,b) => a.price-b.price);
+        $("charterExamples").replaceChildren(...examples.map(leg => card({kind:"direct",leg,minutes:leg.minutes,price:leg.price}, airport)));
+        if (!examples.length) $("charterExamples").textContent = "W ostatnim odczycie nie potwierdzono pojedynczych biletów w tej sekcji.";
+        const fold = x => String(x).toLowerCase().replaceAll("ł", "l").normalize("NFD").replace(/\p{M}/gu,"").trim();
+        const filterCatalog = () => {
+          const query = fold($("charterSearch").value);
+          const shown = entries.filter(x => fold(`${airport(x.destination)} ${x.country || ""}`).includes(query));
+          $("charterCatalog").replaceChildren(...shown.map(x => link(`${airport(x.destination)} · od ${pln(x.from_pln)}`, x.link, "r.pl")));
+          if (!shown.length) $("charterCatalog").textContent = catalog.error ? "Nie udało się odczytać katalogu." : entries.length ? "Brak takiego kierunku w katalogu." : "Brak świeżego odczytu katalogu.";
+        };
+        $("charterSearch").oninput = filterCatalog; filterCatalog();
         if (mine.error) throw mine.error;
-        const data = mine.data;
+        const data = mine.data, items = (data?.items || []).filter(x => freshFlight(x.leg));
         let note = !id ? "Możesz przejrzeć kierunki Rainbow poniżej." : !data
           ? "Nie ma jeszcze świeżego odczytu dla tych ustawień."
-          : `Sprawdzono: ${new Date(data.checked_at).toLocaleString("pl-PL")}. ${data.partial ? "Sprawdzono część tras. " : ""}${data.items.length ? "" : "Nie znaleziono propozycji w sprawdzonych trasach. "}`;
+          : `Sprawdzono: ${new Date(data.checked_at).toLocaleString("pl-PL")}. ${data.partial ? "Sprawdzono część tras. " : ""}${items.length ? "" : "Nie znaleziono propozycji w sprawdzonych trasach. "}`;
         if (id) note += " To propozycje czarterowe, nie alerty na Telegram: biuro nie potwierdza klasy kabiny w tym zestawieniu.";
         $("charterState").textContent = note;
-        $("charterList").replaceChildren(...(data?.items || []).map(x => card(x, airport)));
-        if (!id) $("charterIdeas").open = true;
+        $("charterList").replaceChildren(...items.map(x => card(x, airport)));
+        if (!items.length) $("charterIdeas").open = true;
       } catch {
         if (serial === req) $("charterState").textContent = "Nie udało się pobrać propozycji. Wybierz Odśwież, aby spróbować ponownie.";
       }

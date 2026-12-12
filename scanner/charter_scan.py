@@ -1,6 +1,7 @@
 """Shared, bounded search for public charter tickets and optional onward flights."""
 
 import re
+import sys
 import time
 import urllib.error
 from datetime import date, datetime, timedelta, timezone
@@ -91,11 +92,11 @@ def connection(leg, dest, day, fl, f):
     # Read the local departure of the second, separately priced ticket.
     # Never infer a connection merely because two flights share a date.
     stamp = fl["departure"].partition(" → ")[0]
-    m = re.fullmatch(r"(\d{1,2}:\d{2} [AP]M) on (?:\w+, )?([A-Za-z]+ \d{1,2})(?:, (\d{4}))?", stamp, re.I)
+    m = re.fullmatch(r"(\d{1,2})(?::(\d{2}))?\s*([AP]M) on (?:\w+, )?([A-Za-z]+ \d{1,2})(?:, (\d{4}))?", stamp, re.I)
     if not m:
         return None
     try:
-        dt = datetime.strptime("%s %s %s" % (m[2], m[3] or day[:4], m[1]), "%B %d %Y %I:%M %p")
+        dt = datetime.strptime(f"{m[4]} {m[5] or day[:4]} {m[1]}:{m[2] or '00'} {m[3]}", "%B %d %Y %I:%M %p")
         if dt.date().isoformat() != day:
             return None
         at = arrival(leg)
@@ -143,21 +144,26 @@ def build_results(f, boards, onward, now):
             sorted(leads.values(), key=lambda x: x["leg"]["price"])[:5])
 
 
-def run():
+def featured(legs, now):
+    until = now + timedelta(days=45)
+    return [leg for leg in sorted(legs, key=lambda x: (x["price"], x["depart_at"]))
+            if now < datetime.fromisoformat(leg["depart_at"]) <= until][:3]
+
+
+def run(catalog_only=False):
     now = datetime.now(timezone.utc)
     stamp = now.isoformat()
     slot = int(now.timestamp() // 21600)
     site = rainbow.PublicSite()
     catalog = rainbow.catalogue(site.read(rainbow.ROOT))
-    radar.api("POST", "charter_catalog", body={
-        "id": 1, "checked_at": stamp, "destinations": sorted(catalog.values(), key=lambda r: r["from_pln"])
-    }, params={"on_conflict": "id"})
-    active = radar.fetch_all_rows("monitors", {"status": "eq.active", "profiles.status": "eq.active",
+    active = [] if catalog_only else radar.fetch_all_rows("monitors", {"status": "eq.active", "profiles.status": "eq.active",
         "select": "id,filters,queue_generation,profiles!inner(status)", "order": "id.asc"})
     active = [m for m in active if eligible(m["filters"])]
     boards, issues = {}, []
     needed = {d for m in active for d in wanted(m["filters"], catalog)}
-    for code in rotated(needed, MAX_BOARDS, slot):
+    ordered = sorted(catalog.values(), key=lambda r: (r["from_pln"],r["destination"]))
+    public_examples = [board["destination"] for board in ordered[:2]]
+    for code in public_examples + rotated(needed.difference(public_examples), MAX_BOARDS-len(public_examples), slot):
         try:
             time.sleep(1)
             boards[code] = rainbow.departures(site.read(rainbow.single_url(catalog[code]["link"])),
@@ -167,6 +173,12 @@ def run():
             print("Rainbow %s: %s" % (code, str(exc)[:120]), flush=True)
             if isinstance(exc, urllib.error.HTTPError) and exc.code in {403, 429, 503}:
                 break
+    for code in public_examples:
+        catalog[code]["examples"] = featured(boards.get(code, []), now)
+    public_count = sum(len(catalog[code]["examples"]) for code in public_examples)
+    radar.api("POST", "charter_catalog", body={
+        "id": 1, "checked_at": stamp, "destinations": ordered
+    }, params={"on_conflict": "id"})
     combos = {m["id"]: {(leg["destination"], dest, day) for leg, dest in first_legs(m["filters"], boards, now)
                         if dest for day in onward_days(leg)} for m in active}
     onward = {}
@@ -193,9 +205,14 @@ def run():
         count += len(items)
     print("Czartery: kierunki %d, odczytane tablice %d, sprawdzone doloty %d, propozycje %d" %
           (len(catalog), len(boards), len(onward), count), flush=True)
+    print("Datowane okazje katalogowe: %d; uprawnione monitory: %d; trasy/daty dolotu do sprawdzenia: %d" %
+          (public_count, len(active), len(set().union(*combos.values()))), flush=True)
+    for code in public_examples:
+        for leg in catalog[code]["examples"][:1]:
+            print("Publiczny bilet Rainbow: {origin} → {destination}, {date}, {price} PLN w jedną stronę".format(**leg), flush=True)
     if issues:
         raise RuntimeError("Nie udało się odczytać publicznych tablic: " + ", ".join(issues))
 
 
 if __name__ == "__main__":
-    run()
+    run(catalog_only="--catalog-only" in sys.argv)

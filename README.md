@@ -17,6 +17,9 @@ jej stanu, tokenów Telegrama ani historii alertów.
 - `.github/workflows/telegram-feedback.yml` — cogodzinny health-check i awaryjny odbiór reakcji z Telegrama;
 - Google Flights — wspólny kolektor z kontrolowanym limitem zapytań i retry dla przejściowych błędów;
 - RSS źródeł promocyjnych — Secret Flying, Fly4Free, LoyaltyLobby, OMAAT, Travel Dealz, View From The Wing i FlyerTalk;
+- Telegram Login — jedyne logowanie i jednocześnie kanał alertów. Panel korzysta
+  z podpisanego `id_token`, a funkcja `supabase/functions/telegram-auth` weryfikuje
+  go po stronie serwera i dopiero wtedy tworzy sesję Supabase.
 
 ### Publiczne czartery i dalszy lot
 
@@ -24,7 +27,9 @@ Zakładka **Czartery** oddziela inspiracje („od”, za osobę w obie strony) o
 biletów w jedną stronę. Niezależny skan cztery razy na dobę czyta publiczny katalog Rainbow
 i najwyżej osiem potrzebnych stron kierunków; nie wywołuje API rezerwacji ani nie zakłada kont.
 Powtarzające się odczyty są współdzielone między monitorami. Jedynym źródłem czarterowym
-w tym wydaniu jest Rainbow.
+w tym wydaniu jest Rainbow. Dla całego katalogu można filtrować kierunki po mieście,
+kodzie i kraju. Z dwóch kierunków z najniższymi minimami katalogowymi pobieramy także
+konkretne bilety z najbliższych 45 dni. Widać je nawet bez pasującego monitora.
 
 Dla aktywnego monitora w jedną stronę z Economy skaner szuka osobno wycenionego czarteru
 dla jednej osoby. Sprawdza trasę, dzień, cenę, czas i wykluczone linie.
@@ -36,9 +41,6 @@ Publiczna lista biura nie gwarantuje klasy taryfy ani nie rezerwuje miejsc. Dlat
 są osobnymi propozycjami na stronie i nie uruchamiają Telegramu jako potwierdzone alerty.
 Przechowywany jest ostatni katalog i jeden wynik dla danego monitora; po 12 h bez nowego
 potwierdzenia, po zmianie filtrów lub zawieszeniu monitora wynik przestaje być dostępny.
-- Telegram Login — jedyne logowanie i jednocześnie kanał alertów. Panel korzysta
-  z podpisanego `id_token`, a funkcja `supabase/functions/telegram-auth` weryfikuje
-  go po stronie serwera i dopiero wtedy tworzy sesję Supabase.
 
 ## Uruchomienie
 

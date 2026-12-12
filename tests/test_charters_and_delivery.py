@@ -78,6 +78,11 @@ class PublicCharterTest(unittest.TestCase):
                 self.assertIsNone(charter.connection(leg,"HKT","2027-01-31",fl,filt))
         self.assertFalse(charter.onward_days({**leg,"arrive_time":"09:05"}))
 
+    def test_onward_departure_written_without_minutes_is_supported(self):
+        row = charter.connection(ticket(), "HKT", "2027-01-31", onward("3 PM"), F)
+        self.assertEqual(row["onward"]["depart_at"], "2027-01-31T15:00:00+07:00")
+        self.assertIsNone(charter.connection(ticket(), "HKT", "2027-01-31", onward("1 PM"), F))
+
     def test_unpriced_connection_is_a_lead_not_a_total(self):
         leg = ticket()
         rows = charter.build_results(F, {"BKK":[leg]}, {}, NOW)
@@ -98,6 +103,23 @@ class PublicCharterTest(unittest.TestCase):
         pages = [charter.rotated(keys + keys, 4, s) for s in range(4)]
         self.assertTrue(all(len(p) == 4 for p in pages))
         self.assertEqual(set(sum(pages,[])), set(keys))
+
+    def test_featured_keeps_only_future_departures_within_45_days(self):
+        leg = ticket()
+        rows = [{**leg,"depart_at":when,"price":p} for when,p in (
+            ("2026-12-10T18:00:00+01:00",10), ("2027-02-20T18:00:00+01:00",30),
+            ("2027-01-03T18:00:00+01:00",700), ("2026-12-20T18:00:00+01:00",500))]
+        self.assertEqual([x["price"] for x in charter.featured(rows,NOW)], [500,700])
+
+    def test_catalog_only_never_reads_accounts_or_queries_google(self):
+        board = {**BOARD,"from_pln":1400}
+        with patch.object(rainbow,"PublicSite"), patch.object(rainbow,"catalogue",return_value={"BKK":board}), \
+             patch.object(rainbow,"departures",return_value=[]), patch.object(charter.time,"sleep"), \
+             patch.object(radar,"api") as api, patch.object(radar,"fetch_all_rows") as users, \
+             patch.object(gflights,"fetch_gf") as gf:
+            charter.run(catalog_only=True)
+            users.assert_not_called(); gf.assert_not_called()
+            self.assertEqual([c.args[1] for c in api.call_args_list],["charter_catalog"])
 
 
 class ReliabilityTest(unittest.TestCase):

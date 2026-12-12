@@ -3,6 +3,12 @@ on:
   schedule:
     - cron: "35 */6 * * *"
   workflow_dispatch:
+    inputs:
+      catalog_only:
+        description: "Odśwież publiczne czartery bez Google i bez odczytu monitorów"
+        required: false
+        type: boolean
+        default: false
   workflow_run:
     workflows: ["Apply Flight Radar Supabase migrations"]
     types: [completed]
@@ -30,4 +36,10 @@ jobs:
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           GOOGLE_RENDERED_FIRST: "true"
           GOOGLE_BROWSER_QUERY_LIMIT: "8"
-        run: python -u scanner/charter_scan.py
+          CATALOG_ONLY: ${{ inputs.catalog_only == true && 'true' || 'false' }}
+        run: |
+          if [ "$CATALOG_ONLY" = "true" ]; then
+            python -u scanner/charter_scan.py --catalog-only
+          else
+            python -u scanner/charter_scan.py
+          fi
