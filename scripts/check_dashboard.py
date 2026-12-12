@@ -7,12 +7,12 @@ from playwright.sync_api import sync_playwright, expect
 
 SITE = Path(__file__).resolve().parents[1] / "site"
 MOCK = """
-window.ASIA_RADAR_CONFIG={supabaseUrl:"https://test.supabase.co",supabaseAnonKey:"test"};
+window.ASIA_RADAR_CONFIG={supabaseUrl:"https://test.supabase.co",supabaseAnonKey:"test",selectiveScans:window.testSelective};
 window.testQueries=[];
 window.supabase={createClient(){return {
-  auth:{getSession:async()=>({data:{session:{user:{id:"owner"}}}}),onAuthStateChange:()=>{}},
+  auth:{getSession:async()=>({data:{session:{user:{id:"owner"},access_token:"test"}}}),onAuthStateChange:()=>{}},
   from(table){
-    const data={profiles:{status:"active",role:"user"},monitors:[{id:"m",name:"Tajlandia",
+    const data={profiles:{status:"active",role:window.testAdmin?"admin":"user"},scan_runs:[],monitors:[{id:"m",name:"Tajlandia",
       status:"active",filters:{origins:["WAW"],destinations:["HKT"],from:"2027-01-30",to:"2027-01-30",
       cabins:["ECONOMY"],max_stops:1,budget_pln:2000}}],
       charter_catalog:{destinations:[{destination:"BKK",from_pln:800,link:"https://r.pl/bilety-czarterowe",examples:[
@@ -36,7 +36,7 @@ window.supabase={createClient(){return {
           leg:{...arriving,origin:"WAW",destination:"AGA",depart_at:"2026-12-15T10:00:00+01:00",price:399,
             link:"https://r.pl/bilety-czarterowe/maroko/agadir?oneWay=true"}}]};
       return q;
-    },order(){return q},single(){return q},maybeSingle(){return q},
+    },order(){if(table==="profiles") data.profiles=[data.profiles];return q},limit(){return q},single(){return q},maybeSingle(){return q},
       then(ok,err){return Promise.resolve({data:data[table],error:null}).then(ok,err)}}; return q;
   },
   async rpc(name,p){
@@ -142,6 +142,27 @@ def run():
             expect(page.locator("#charterExamples")).to_contain_text("610 zł za osobę")
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             assert not errors, errors
+            page.close()
+        for enabled in (False, True):
+            page = b.new_page(viewport={"width":412,"height":800})
+            page.add_init_script("window.testAdmin=true;window.testSelective="+str(enabled).lower())
+            page.route("**/*",serve)
+            requests = []
+            def intercept_scan(route):
+                requests.append(route.request.post_data_json)
+                route.fulfill(status=202,headers={"Access-Control-Allow-Origin":"*"},json={"ok":True})
+            page.route("https://test.supabase.co/functions/v1/admin-scan",intercept_scan)
+            page.goto("https://radar.test/")
+            page.locator("#adminTab").click()
+            expect(page.locator("#scanUpgrade")).to_be_visible(visible=not enabled)
+            for button, full, failed in (("scanDueButton",False,False),("scanErrorsButton",False,True),("scanFullButton",True,False)):
+                control = page.locator("#"+button)
+                if not enabled and not full:
+                    expect(control).to_be_disabled()
+                    continue
+                with page.expect_response("https://test.supabase.co/functions/v1/admin-scan"):
+                    control.click()
+                assert requests.pop() == {"full_queue_scan":full,"failed_only":failed}
             page.close()
         b.close()
     print("Dashboard: 360/412px + desktop, airport picker, class count, filters and return tickets OK")
