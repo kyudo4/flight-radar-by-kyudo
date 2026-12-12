@@ -1295,6 +1295,8 @@ create table if not exists public.charter_catalog (
   checked_at timestamptz not null,
   destinations jsonb not null check (jsonb_typeof(destinations) = 'array')
 );
+alter table public.charter_catalog add column if not exists arrivals jsonb
+  not null default '[]'::jsonb check (jsonb_typeof(arrivals) = 'array');
 create table if not exists public.monitor_charters (
   monitor_id uuid primary key references public.monitors(id) on delete cascade,
   generation bigint not null,

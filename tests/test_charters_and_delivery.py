@@ -1,7 +1,7 @@
 import json
 import sys
 import unittest
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,7 +21,8 @@ F = {"origins":["WAW"], "destinations":["HKT"], "from":"2027-01-30", "to":"2027-
 
 
 def snapshot(*, one_way=True, people=None, price=1300, total=1300, min_price=1, direction="BKK",
-             timetable_pending=False, include_scheduled=True):
+             timetable_pending=False, include_scheduled=True, origin="WAW", day="2027-01-30",
+             dep_clock="18:00", arr_clock="10:05", shift=None, duration="10:5"):
     # Minimal replica of the reference-table encoding used in the public HTML.
     vals = []
     def put(x):
@@ -29,16 +30,16 @@ def snapshot(*, one_way=True, people=None, price=1300, total=1300, min_price=1, 
     def obj(**fields): return put({k:put(v) for k,v in fields.items()})
     people = people if people is not None else [rainbow.ADULT]
     obj(skad=[], oneWay=one_way, wiek=[put(p) for p in people])
-    start = obj(Iata="WAW", Godzina="18:00")
-    end = obj(Iata=direction, Godzina="10:05")
-    leg = put({"Wylot":start, "Przylot":end, "CzasLotu":put("10:5"), "Cena":put(price),
+    start = obj(Iata=origin, Godzina=dep_clock)
+    end = obj(Iata=direction, Godzina=arr_clock, Przesuniecie=shift)
+    leg = put({"Wylot":start, "Przylot":end, "CzasLotu":put(duration), "Cena":put(price),
                "CenaRazem":put(total), "Pakiety":put([put("ticket")]), "NazwaPrzewoznika":put("LOT"),
                "KodPrzewoznikaIata":put("LO"), "NumerLotu":put("LO6515")})
     tickets = [leg] if include_scheduled else []
     if timetable_pending:
         tickets.append(put({**vals[leg], "CzasLotu":put(None), "NumerLotu":put(""),
                             "Wylot":obj(Iata="WAW", Godzina=""), "Przylot":obj(Iata=direction, Godzina="")}))
-    group = obj(Data="2027-01-30", Cena=min_price, Bilety=tickets)
+    group = obj(Data=day, Cena=min_price, Bilety=tickets)
     obj(wyloty=[group], przyloty=[])
     return '<script id="__NUXT_DATA__" type="application/json">'+json.dumps(vals)+'</script>'
 
@@ -125,12 +126,109 @@ class PublicCharterTest(unittest.TestCase):
     def test_catalog_only_never_reads_accounts_or_queries_google(self):
         board = {**BOARD,"from_pln":1400}
         with patch.object(rainbow,"PublicSite"), patch.object(rainbow,"catalogue",return_value={"BKK":board}), \
+             patch.object(rainbow,"arrival_boards",return_value={}), \
              patch.object(rainbow,"departures",return_value=[]), patch.object(charter.time,"sleep"), \
-             patch.object(radar,"api") as api, patch.object(radar,"fetch_all_rows") as users, \
+             patch.object(radar,"api",return_value=[]) as api, patch.object(radar,"fetch_all_rows") as users, \
              patch.object(gflights,"fetch_gf") as gf:
             charter.run(catalog_only=True)
             users.assert_not_called(); gf.assert_not_called()
-            self.assertEqual([c.args[1] for c in api.call_args_list],["charter_catalog"])
+            self.assertEqual([c.args for c in api.call_args_list],[("GET","charter_catalog"),("POST","charter_catalog")])
+
+
+class InboundCharterTest(unittest.TestCase):
+    PL = {"destination":"WAW", "link":rainbow.ROOT+"/polska/warszawa"}
+
+    def back(self, **kw):
+        opts = dict(origin="BKK", direction="WAW", day="2027-02-05", dep_clock="13:00",
+                    arr_clock="18:00", duration="11:00", price=600, total=600)
+        opts.update(kw)
+        return rainbow.departures(snapshot(**opts), self.PL, NOW.date())
+
+    def test_select_polish_airport_boards_from_selectable_cities_not_price_minima(self):
+        table = [{"Klucz":1,"Miasta":2},"polska",[3,5],{"Klucz":4}, "WAW", {"Klucz":6,"CzyWKonfiguracji":7},"GDN",False]
+        html='<script id="__NUXT_DATA__" type="application/json">'+json.dumps(table)+'</script>'
+        self.assertEqual(list(rainbow.arrival_boards(html)), ["WAW"])
+        self.assertNotIn("from_pln",rainbow.arrival_boards(html)["WAW"])
+
+    def test_reverse_one_way_uses_original_price_and_departure_timezone(self):
+        back, = self.back()
+        self.assertEqual((back["origin"],back["destination"],back["price"],back["minutes"]),("BKK","WAW",600,660))
+        self.assertEqual(back["depart_at"], "2027-02-05T13:00:00+07:00")
+        self.assertIn("oneWay=true",back["link"]); self.assertIn("skad=BKK",back["link"])
+        self.assertFalse(self.back(origin="KTW"))
+        with self.assertRaises(ValueError): self.back(one_way=False)
+        with self.assertRaises(ValueError): self.back(total=1200)
+
+    def test_overnight_crossing_and_warsaw_dst(self):
+        back, = self.back(origin="CUN",dep_clock="16:50",arr_clock="09:45",shift=1,duration="10:55")
+        self.assertEqual((back["minutes"],back["depart_at"]),(655,"2027-02-05T16:50:00-05:00"))
+        self.assertFalse(self.back(origin="CUN",dep_clock="16:50",arr_clock="09:45",shift=None,duration="10:55"))
+        self.assertIsNone(rainbow.inbound_times("BKK",date(2027,3,28),time(0),time(2,30),None,500))
+
+    def test_inbound_matches_monitor_by_local_departure_and_actual_route(self):
+        back, = self.back()
+        f={**F,"origins":["BKK"],"destinations":["WAW"],"from":back["date"],"to":back["date"]}
+        self.assertEqual(charter.build_results(f,{"WAW":[back]}, {}, NOW)[0]["kind"],"direct")
+        self.assertEqual(charter.build_results({**f,"origins":["DMK"]},{"WAW":[back]}, {}, NOW),[])
+        different, = self.back(duration="12:00")
+        self.assertEqual((different["published_minutes"],different["minutes"]),(720,660))
+        self.assertEqual(charter.build_results({**f,"max_duration_h":11},{"WAW":[different]}, {}, NOW),[])
+
+    def test_round_trip_exact_endpoints_windows_total_price_and_each_direction(self):
+        out=ticket(); back,=self.back()
+        f={**F,"destinations":["BKK"],"trip_type":"round_trip","return_from":back["date"],"return_to":back["date"],
+           "max_duration_h":11,"max_stops":0,"direct_only":True}
+        boards={"BKK":[out],"WAW":[back]}
+        self.assertTrue(charter.eligible(f))
+        self.assertEqual(charter.board_requests(f,boards),{("BKK","WAW")})
+        row, = charter.build_results(f,boards,{},NOW)
+        self.assertEqual((row["kind"],row["price"],row["return_leg"]["price"]),("round_trip",1900,600))
+        for filters, boardset in [({**f,"budget_pln":1899},boards), ({**f,"max_duration_h":10.5},boards),
+                                  ({**f,"return_to":"2027-02-04"},boards), (f,{"BKK":[out]}),
+                                  (f,{"WAW":[{**back,"origin":"DMK"}],"BKK":[out]}),
+                                  ({**f,"excluded_airlines":["other"]},{"WAW":[{**back,"airline":"Other"}],"BKK":[out]})]:
+            self.assertFalse(charter.build_results(filters,boardset,{},NOW))
+        fast_back = {**back,"date":"2027-01-31","depart_at":"2027-01-31T02:00:00+07:00"}
+        self.assertFalse(charter.build_results({**f,"return_from":fast_back["date"]},{"BKK":[out],"WAW":[fast_back]}, {},NOW))
+        self.assertEqual(list(charter.first_legs(f,boards,NOW)),[])
+
+    def test_budget_rotation_and_recent_prices_survive_only_unchecked_boards(self):
+        arrivals = {k:{**self.PL,"destination":k} for k in ("WAW","GDN","KTW","KRK","POZ","WRO","RZE","LUZ","BZG")}
+        plans = [charter.board_plan(["DJE","AGA"],arrivals,{("BKK","GDN"),("KTW","SGN")},i) for i in range(12)]
+        self.assertTrue(all(len(p)==len(set(p))<=charter.MAX_BOARDS and "WAW" in p for p in plans))
+        self.assertTrue(any("GDN" in p and "BKK" in p for p in plans))
+        leg=self.back(day="2026-12-17")[0]
+        previous=[{**arrivals["WAW"],"checked_at":(NOW-timedelta(hours=6)).isoformat(),"examples":[leg]},
+                  {**arrivals["GDN"],"checked_at":(NOW-timedelta(hours=12)).isoformat(),"examples":[leg]}]
+        rows={r["destination"]:r for r in charter.arrival_catalog(arrivals,{},previous,NOW)}
+        self.assertEqual(rows["WAW"]["checked_at"],previous[0]["checked_at"]); self.assertEqual(rows["WAW"]["examples"],[leg])
+        self.assertNotIn("examples",rows["GDN"])
+        self.assertEqual(charter.arrival_catalog({"WAW":self.PL},{"WAW":[]},previous,NOW)[0]["examples"],[])
+        self.assertEqual(charter.arrival_examples([leg,{**leg,"price":3000},{**leg,"origin":"DJE"}],NOW),
+                         [leg,{**leg,"origin":"DJE"}])
+
+    def test_scanner_persists_inbound_and_round_trip_for_the_right_monitors_without_google(self):
+        fixed=datetime(2027,1,1,tzinfo=timezone.utc)
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None): return fixed
+        out=ticket(); back,=self.back()
+        mon1={**F,"origins":["BKK"],"destinations":["WAW"],"from":back["date"],"to":back["date"]}
+        mon2={**F,"destinations":["BKK"],"trip_type":"round_trip","return_from":back["date"],"return_to":back["date"]}
+        monitors=[{"id":name,"queue_generation":i,"filters":f} for i,(name,f) in enumerate([("in",mon1),("both",mon2)])]
+        with patch.object(charter,"datetime",Clock), patch.object(rainbow,"PublicSite"), \
+                patch.object(rainbow,"catalogue",return_value={"BKK":{**BOARD,"from_pln":800}}), \
+                patch.object(rainbow,"arrival_boards",return_value={"WAW":self.PL}), \
+                patch.object(rainbow,"departures",side_effect=lambda html,b,today: [back if b["destination"]=="WAW" else out]), \
+                patch.object(charter.time,"sleep"), patch.object(radar,"fetch_all_rows",return_value=monitors), \
+                patch.object(radar,"api",return_value=[]) as api, patch.object(gflights,"fetch_gf") as gf:
+            charter.run()
+            gf.assert_not_called()
+        catalog=next(c.kwargs["body"] for c in api.call_args_list if c.args==("POST","charter_catalog"))
+        self.assertEqual([(r["destination"],r["examples"][0]["origin"]) for r in catalog["arrivals"]],[("WAW","BKK")])
+        batches=[c.kwargs["body"] for c in api.call_args_list if c.args==("POST","monitor_charters")]
+        self.assertEqual([(b["monitor_id"],b["generation"],b["items"][0]["kind"],b["items"][0]["price"],b["partial"]) for b in batches],
+                         [("in",0,"direct",600,False),("both",1,"round_trip",1900,False)])
 
 
 class ReliabilityTest(unittest.TestCase):

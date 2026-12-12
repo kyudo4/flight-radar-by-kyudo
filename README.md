@@ -30,6 +30,11 @@ Powtarzające się odczyty są współdzielone między monitorami. Jedynym źró
 w tym wydaniu jest Rainbow. Dla całego katalogu można filtrować kierunki po mieście,
 kodzie i kraju. Z dwóch kierunków z najniższymi minimami katalogowymi pobieramy także
 konkretne bilety z najbliższych 45 dni. Widać je nawet bez pasującego monitora.
+Wybór **Do Polski** pokazuje osobno wycenione bilety z zagranicy: dla każdego
+sprawdzonego polskiego lotniska po jednym najtańszym bilecie z każdego lotniska
+wylotu w oknie 45 dni. Tablice polskich lotnisk są odczytywane rotacyjnie w tym
+samym limicie ośmiu stron; nieprzeczytany ponownie wynik wygasa po 12 godzinach.
+Nie odwracamy trasy ani nie bierzemy ceny za odcinek z pakietu powrotnego.
 
 Dla aktywnego monitora w jedną stronę z Economy skaner szuka osobno wycenionego czarteru
 dla jednej osoby. Sprawdza trasę, dzień, cenę, czas i wykluczone linie.
@@ -39,6 +44,13 @@ przesiadkę; budżet, czas od startu do celu i limit przesiadek dotyczą całej 
 Bez potwierdzonego dolotu pokazuje wyłącznie koszt pierwszego biletu i link do szukania drugiego.
 Publiczna lista biura nie gwarantuje klasy taryfy ani nie rezerwuje miejsc. Dlatego czartery
 są osobnymi propozycjami na stronie i nie uruchamiają Telegramu jako potwierdzone alerty.
+Dla monitora **tam i z powrotem** oba loty czarterowe muszą być wycenione osobno,
+łączyć te same dwa lotniska w przeciwnych kierunkach i pasować do obu okien dat.
+Budżet dotyczy sumy, a ograniczenie czasu i wykluczenia linii każdego rejsu osobno.
+Godziny wylotu są miejscowe; czas przylotu do Polski uwzględnia zmianę dnia i strefę
+wylotu. Jeśli czas podany przez biuro różni się od rozkładu, przy limicie przyjmujemy dłuższy.
+To dwa osobne bilety, nie jedna rezerwacja; przewoźnik może ograniczać możliwość
+zakupu samego przylotu. Kierunki i szczegóły pozostają dostępne do sprawdzenia u biura.
 Przechowywany jest ostatni katalog i jeden wynik dla danego monitora; po 12 h bez nowego
 potwierdzenia, po zmianie filtrów lub zawieszeniu monitora wynik przestaje być dostępny.
 

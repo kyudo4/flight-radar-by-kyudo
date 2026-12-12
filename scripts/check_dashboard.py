@@ -23,7 +23,20 @@ window.supabase={createClient(){return {
       monitor_charters:{checked_at:"2026-12-12T10:00:00Z",items:[{kind:"lead",destination:"HKT",
         leg:{origin:"WAW",destination:"BKK",depart_at:"2027-01-30T18:00:00+01:00",price:1300,number:"LO1",
         airline:"LOT",link:"https://r.pl/bilety-czarterowe"},onward_link:"https://www.google.com/travel/flights"}]}};
-    const q={select(){return q},eq(){return q},order(){return q},single(){return q},maybeSingle(){return q},
+    const arriving={origin:"AGA",destination:"WAW",depart_at:"2026-12-18T15:15:00+01:00",price:199,minutes:295,
+      number:"EX9",airline:"Example",origin_country:"Maroko",link:"https://r.pl/bilety-czarterowe/polska/warszawa?oneWay=true&skad=AGA"};
+    data.charter_catalog.arrivals=[{destination:"WAW",country:"Polska",checked_at:"2026-12-12T10:00:00Z",
+      examples:[arriving],link:"https://r.pl/bilety-czarterowe/polska/warszawa"},
+      {destination:"GDN",checked_at:"2026-12-11T10:00:00Z",examples:[{...arriving,price:98,destination:"GDN"}]}];
+    data.monitors.push({id:"round",name:"Maroko w obie strony",status:"active",filters:{...data.monitors[0].filters,
+      destinations:["AGA"],trip_type:"round_trip",return_from:"2026-12-18",return_to:"2026-12-18"}});
+    const q={select(){return q},eq(k,v){
+      if(table==="monitor_charters" && k==="monitor_id" && v==="round")
+        data.monitor_charters={checked_at:"2026-12-12T10:00:00Z",items:[{kind:"round_trip",price:598,return_leg:arriving,
+          leg:{...arriving,origin:"WAW",destination:"AGA",depart_at:"2026-12-15T10:00:00+01:00",price:399,
+            link:"https://r.pl/bilety-czarterowe/maroko/agadir?oneWay=true"}}]};
+      return q;
+    },order(){return q},single(){return q},maybeSingle(){return q},
       then(ok,err){return Promise.resolve({data:data[table],error:null}).then(ok,err)}}; return q;
   },
   async rpc(name,p){if(name==="get_my_offer_matches"){
@@ -77,11 +90,28 @@ def run():
             expect(page.locator("#charterCatalog")).to_contain_text("800")
             page.locator("#charterSearch").fill("zzz")
             expect(page.locator("#charterCatalog")).to_contain_text("Brak takiego kierunku")
+            page.locator("#charterSearch").fill("")
+            page.get_by_role("button",name="Do Polski",exact=True).click()
+            expect(page.locator("#charterExamples article")).to_have_count(1)
+            expect(page.locator("#charterExamples")).to_contain_text("199 zł za osobę")
+            expect(page.locator("#charterExamples a")).to_have_attribute("href","https://r.pl/bilety-czarterowe/polska/warszawa?oneWay=true&skad=AGA")
+            page.locator("#charterSearch").fill("maroko")
+            expect(page.locator("#charterExamples article")).to_have_count(1)
+            page.locator("#charterSearch").fill("CUN")
+            expect(page.locator("#charterExamples")).to_contain_text("Brak sprawdzonych biletów")
+            page.locator("#charterSearch").fill("")
+            page.locator("#charterMonitor").select_option("round")
+            expect(page.locator("#charterList")).to_contain_text("598 zł łącznie za osobę")
+            expect(page.locator("#charterList a")).to_have_count(2)
+            expect(page.locator("#charterList")).not_to_contain_text("NaN")
+            expect(page.locator("#charterToPL")).to_have_attribute("aria-pressed","true")
+            page.get_by_role("button",name="Z Polski",exact=True).click()
+            expect(page.locator("#charterExamples")).to_contain_text("610 zł za osobę")
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             assert not errors, errors
             page.close()
         b.close()
-    print("Dashboard: 360px + desktop, overlapping filters, separate charter prices OK")
+    print("Dashboard: 360px + desktop, outbound/inbound filters and two separately priced return tickets OK")
 
 if __name__ == "__main__":
     run()

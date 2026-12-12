@@ -34,17 +34,45 @@ def rotated(values, limit, slot):
 
 
 def eligible(f):
-    return (f.get("trip_type", "one_way") == "one_way" and
-            "ECONOMY" in (f.get("cabins") or [f.get("cabin")]) and bool(f.get("from") and f.get("to")))
+    trip = f.get("trip_type", "one_way")
+    return (trip in {"one_way", "round_trip"} and (trip != "round_trip" or bool(f.get("return_from") and f.get("return_to")))
+            and "ECONOMY" in (f.get("cabins") or [f.get("cabin")]) and bool(f.get("from") and f.get("to")))
+
+
+def board_requests(f, catalog):
+    """Keep the two boards of a direct round trip together when rotating work."""
+    origins = set(f.get("origins") or [])
+    dests = set(f.get("destinations") or [])
+    cross = {(o, d) for o in origins for d in dests if (o in rainbow.POLISH_AIRPORTS) != (d in rainbow.POLISH_AIRPORTS)}
+    if f.get("trip_type") == "round_trip":
+        return {tuple(sorted((o,d))) for o,d in cross if o in catalog and d in catalog}
+    boards = {d for _, d in cross if d in catalog}
+    if origins & rainbow.POLISH_AIRPORTS and not f.get("direct_only") and f.get("max_stops") != 0:
+        boards.update(code for code, (_, beyond) in HUBS.items() if code in catalog and beyond & dests)
+    return {(code,) for code in boards}
 
 
 def wanted(f, catalog):
-    dests = set(f.get("destinations") or [])
-    direct = dests & catalog.keys()
-    via = {code for code, (_, beyond) in HUBS.items() if code in catalog and beyond & dests}
-    if f.get("direct_only") or f.get("max_stops") == 0:
-        via.clear()
-    return direct | via
+    return {code for group in board_requests(f, catalog) for code in group}
+
+
+def board_plan(public_out, arrivals, requests, slot):
+    plan = list(public_out)
+    if "WAW" in arrivals:
+        plan.append("WAW")
+    regional = set(arrivals) - {"WAW"}
+    plan.extend(rotated(regional, 1, slot))
+    groups = sorted(requests)
+    if groups:
+        i = slot % len(groups)
+        for group in groups[i:] + groups[:i]:
+            missing = [c for c in group if c not in plan]
+            if len(plan) + len(missing) <= MAX_BOARDS:
+                plan.extend(missing)
+    if "KTW" in regional and "KTW" not in plan and len(plan) < MAX_BOARDS:
+        plan.append("KTW")
+    plan.extend(rotated(regional.difference(plan), MAX_BOARDS - len(plan), slot))
+    return plan
 
 
 def excluded(f, *values):
@@ -52,14 +80,23 @@ def excluded(f, *values):
                for s in f.get("excluded_airlines") or [] if s.strip())
 
 
+def flight_limit_minutes(leg):
+    return max(leg["minutes"], leg.get("published_minutes", 0))
+
+
+def fits(f, leg, origins, lo, hi, now):
+    return (leg["origin"] in origins and lo <= leg["date"] <= hi and datetime.fromisoformat(leg["depart_at"]) > now
+            and leg["price"] <= f["budget_pln"]
+            and (not f.get("max_duration_h") or flight_limit_minutes(leg) <= 60 * f["max_duration_h"])
+            and not excluded(f, leg["code"], leg["airline"]))
+
+
 def first_legs(f, boards, now):
+    if f.get("trip_type") == "round_trip":
+        return  # round trips use two dated charter tickets, never an unpriced lead
     for code in wanted(f, boards):
         for leg in boards[code]:
-            if (leg["origin"] not in f["origins"] or not f["from"] <= leg["date"] <= f["to"]
-                    or datetime.fromisoformat(leg["depart_at"]) <= now
-                    or leg["price"] > f["budget_pln"]
-                    or (f.get("max_duration_h") and leg["minutes"] > 60 * f["max_duration_h"])
-                    or excluded(f, leg["code"], leg["airline"])):
+            if not fits(f, leg, f["origins"], f["from"], f["to"], now):
                 continue
             if code in f["destinations"]:
                 yield leg, None
@@ -113,7 +150,8 @@ def connection(leg, dest, day, fl, f):
         total = leg["minutes"] + int(wait.total_seconds() // 60) + minutes
         changes = 1 + fl["stops"]
         if (price > f["budget_pln"] or (f.get("max_duration_h") and total > f["max_duration_h"] * 60)
-                or changes > f.get("max_stops", 9) or excluded(f, fl.get("airline",""), fl["airline_name"])):
+                or (f.get("max_stops") is not None and changes > f["max_stops"])
+                or excluded(f, fl.get("airline",""), fl["airline_name"])):
             return None
         return {"leg": leg, "kind": "combined", "price": price, "minutes": total, "changes": changes,
                 "wait_minutes": int(wait.total_seconds() // 60), "onward": {
@@ -124,7 +162,29 @@ def connection(leg, dest, day, fl, f):
         return None
 
 
+def round_trip_results(f, boards, now):
+    returns = {}
+    for code in set(f["origins"]) & boards.keys():
+        for back in boards[code]:
+            if fits(f, back, f["destinations"], f["return_from"], f["return_to"], now):
+                returns.setdefault((back["origin"], back["destination"]), []).append(back)
+    items = []
+    for code in set(f["destinations"]) & boards.keys():
+        for leg in boards[code]:
+            if not fits(f, leg, f["origins"], f["from"], f["to"], now):
+                continue
+            arrival_utc = datetime.fromisoformat(leg["depart_at"]).astimezone(timezone.utc) + timedelta(minutes=flight_limit_minutes(leg))
+            for back in returns.get((leg["destination"], leg["origin"]), []):
+                price = leg["price"] + back["price"]
+                if (back["date"] > leg["date"] and datetime.fromisoformat(back["depart_at"]) > arrival_utc
+                        and price <= f["budget_pln"]):
+                    items.append({"kind":"round_trip", "leg":leg, "return_leg":back, "price":price})
+    return sorted(items, key=lambda x:(x["price"], x["leg"]["depart_at"], x["return_leg"]["depart_at"]))[:30]
+
+
 def build_results(f, boards, onward, now):
+    if f.get("trip_type") == "round_trip":
+        return round_trip_results(f, boards, now)
     matches, leads = {}, {}
     for leg, dest in first_legs(f, boards, now):
         key = (leg["origin"], leg["depart_at"], leg["number"], leg["destination"], dest)
@@ -150,24 +210,52 @@ def featured(legs, now):
             if now < datetime.fromisoformat(leg["depart_at"]) <= until][:3]
 
 
+def arrival_examples(legs, now):
+    # Show each foreign origin, not just three cheap dates from one airport.
+    by_origin = {}
+    until = now + timedelta(days=45)
+    for leg in sorted(legs, key=lambda x:(x["price"], x["depart_at"])):
+        if now < datetime.fromisoformat(leg["depart_at"]) <= until:
+            by_origin.setdefault(leg["origin"], leg)
+    return list(by_origin.values())
+
+
+def arrival_catalog(arrivals, boards, previous, now):
+    old = {r["destination"]:r for r in previous if isinstance(r,dict) and r.get("destination")}
+    result = []
+    for code, board in arrivals.items():
+        entry = {**board, "link":rainbow.single_url(board["link"])}
+        if code in boards:
+            entry.update(checked_at=now.isoformat(), examples=arrival_examples(boards[code], now))
+        elif old.get(code, {}).get("checked_at"):
+            checked = datetime.fromisoformat(old[code]["checked_at"])
+            if now - timedelta(hours=12) < checked <= now:
+                entry.update(checked_at=checked.isoformat(), examples=arrival_examples(old[code].get("examples", []), now))
+        result.append(entry)
+    return result
+
+
 def run(catalog_only=False):
     now = datetime.now(timezone.utc)
     stamp = now.isoformat()
     slot = int(now.timestamp() // 21600)
     site = rainbow.PublicSite()
-    catalog = rainbow.catalogue(site.read(rainbow.ROOT))
+    index = site.read(rainbow.ROOT)
+    catalog = rainbow.catalogue(index)
+    arrivals = rainbow.arrival_boards(index)
+    all_boards = {**catalog, **arrivals}
     active = [] if catalog_only else radar.fetch_all_rows("monitors", {"status": "eq.active", "profiles.status": "eq.active",
         "select": "id,filters,queue_generation,profiles!inner(status)", "order": "id.asc"})
     active = [m for m in active if eligible(m["filters"])]
     boards, issues = {}, []
-    needed = {d for m in active for d in wanted(m["filters"], catalog)}
+    needed = {group for m in active for group in board_requests(m["filters"], all_boards)}
     ordered = sorted(catalog.values(), key=lambda r: (r["from_pln"],r["destination"]))
     public_examples = [board["destination"] for board in ordered[:2]]
-    for code in public_examples + rotated(needed.difference(public_examples), MAX_BOARDS-len(public_examples), slot):
+    for code in board_plan(public_examples, arrivals, needed, slot):
         try:
             time.sleep(1)
-            boards[code] = rainbow.departures(site.read(rainbow.single_url(catalog[code]["link"])),
-                                               catalog[code], now.astimezone(rainbow.WARSAW).date())
+            boards[code] = rainbow.departures(site.read(rainbow.single_url(all_boards[code]["link"])),
+                                               all_boards[code], now.astimezone(rainbow.WARSAW).date())
         except Exception as exc:
             issues.append(code)
             print("Rainbow %s: %s" % (code, str(exc)[:120]), flush=True)
@@ -176,8 +264,11 @@ def run(catalog_only=False):
     for code in public_examples:
         catalog[code]["examples"] = featured(boards.get(code, []), now)
     public_count = sum(len(catalog[code]["examples"]) for code in public_examples)
+    prev = radar.api("GET", "charter_catalog", params={"id":"eq.1", "select":"arrivals",
+                     "checked_at":"gt." + (now - timedelta(hours=12)).isoformat()})
+    arriving = arrival_catalog(arrivals, boards, prev[0].get("arrivals", []) if prev else [], now)
     radar.api("POST", "charter_catalog", body={
-        "id": 1, "checked_at": stamp, "destinations": ordered
+        "id": 1, "checked_at": stamp, "destinations": ordered, "arrivals":arriving
     }, params={"on_conflict": "id"})
     combos = {m["id"]: {(leg["destination"], dest, day) for leg, dest in first_legs(m["filters"], boards, now)
                         if dest for day in onward_days(leg)} for m in active}
@@ -194,10 +285,11 @@ def run(catalog_only=False):
     for m in active:
         filters = m["filters"]
         items = build_results(filters, boards, onward, now)
-        targets = wanted(filters, catalog)
+        targets = wanted(filters, all_boards)
         # If all selected source reads failed, preserve the last good batch
         # (which expires automatically) rather than publishing a false zero.
-        if targets and not targets.intersection(boards):
+        requests = board_requests(filters, all_boards)
+        if requests and not any(set(group).issubset(boards) for group in requests):
             continue
         partial = not targets.issubset(boards) or not combos[m["id"]].issubset(onward)
         radar.api("POST", "monitor_charters", body={"monitor_id": m["id"], "generation": m["queue_generation"],
@@ -210,6 +302,11 @@ def run(catalog_only=False):
     for code in public_examples:
         for leg in catalog[code]["examples"][:1]:
             print("Publiczny bilet Rainbow: {origin} → {destination}, {date}, {price} PLN w jedną stronę".format(**leg), flush=True)
+    fresh_inbound = [l for entry in arriving if entry.get("checked_at") == stamp for l in entry.get("examples", [])]
+    print("Do Polski: %d sprawdzonych lotnisk, %d osobno wycenionych tras na 45 dni" %
+          (len(arrivals.keys() & boards.keys()), len(fresh_inbound)), flush=True)
+    for leg in sorted(fresh_inbound, key=lambda x:x["price"])[:2]:
+        print("Bilet do Polski: {origin} → {destination}, {date}, {price} PLN".format(**leg), flush=True)
     if issues:
         raise RuntimeError("Nie udało się odczytać publicznych tablic: " + ", ".join(issues))
 

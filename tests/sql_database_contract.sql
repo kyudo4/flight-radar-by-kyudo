@@ -120,6 +120,7 @@ create unique index monitor_scan_items_round_trip_key
 \ir ../supabase/migrations/20260803000100_final_audit_hardening.sql
 \ir ../supabase/migrations/20260810000100_offer_city_code_search.sql
 \ir ../supabase/migrations/20261212000100_charter_boards.sql
+\ir ../supabase/migrations/20261212000200_charter_arrivals.sql
 
 insert into public.profiles(id) values ('00000000-0000-0000-0000-000000000001');
 insert into public.monitors(id, user_id, filters) values (
@@ -137,7 +138,15 @@ grant usage on schema auth to authenticated;
 grant select on public.monitors, public.profiles to authenticated;
 insert into public.monitor_charters values
  ('10000000-0000-0000-0000-000000000001',0,now(),false,'[]');
-insert into public.charter_catalog values (1,now(),'[]');
+insert into public.charter_catalog(id,checked_at,destinations) values (1,now(),'[]');
+do $$ begin
+  if (select arrivals from public.charter_catalog where id=1) <> '[]'::jsonb
+  then raise exception 'old catalog write incompatible with arrivals'; end if;
+  begin
+    update public.charter_catalog set arrivals='{}';
+    raise exception 'malformed arrivals accepted';
+  exception when check_violation then null; end;
+end $$;
 set local role authenticated;
 set local test.charter_uid = '00000000-0000-0000-0000-000000000001';
 do $$ begin
