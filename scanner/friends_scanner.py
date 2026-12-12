@@ -101,12 +101,19 @@ def log(text):
     print("[%s] %s" % (datetime.utcnow().isoformat(timespec="seconds"), text), flush=True)
 
 
-def update_scan_progress(run_id, query_count, offer_count):
+def scan_progress(total, selected, completed):
+    return {"due_count": total, "selected_count": selected,
+            "deferred_count": max(0, total - completed),
+            "coverage_percent": round(100 * completed / total, 2) if total else 0}
+
+
+def update_scan_progress(run_id, query_count, offer_count, progress):
     """Expose bounded progress without making a failed status write fatal."""
     try:
         api("PATCH", "scan_runs", body={
             "query_count": query_count,
             "offer_count": offer_count,
+            **progress,
             "status": "running",
         }, params={"id": "eq." + run_id})
     except Exception as exc:
@@ -569,7 +576,9 @@ def task_error(task, error):
 
 def _queue_item_priority(item):
     """Finish unscanned work before refreshing already completed queries."""
-    return (item.get("last_scanned_at") or "",
+    return (not bool(item.get("recheck_at")),
+            item.get("recheck_at") or "",
+            item.get("last_scanned_at") or "",
             item.get("next_scan_at") or "",
             item.get("created_at") or "",
             item.get("id") or "")
@@ -600,7 +609,14 @@ def _select_fair_bucket(items, max_count, allowed_cabins):
             entries.sort(key=lambda entry: _queue_item_priority(entry[1]))
 
     cabin_priority = {"business": 0, "economy": 1, "premium-economy": 2, "first": 3}
-    cabins = sorted(by_cabin_monitor, key=lambda cabin: (cabin_priority.get(cabin, 99), cabin))
+    # Give a new/edited monitor a first result even on short passes. Keep the
+    # round-robin turns and separate First budget after choosing the start.
+    def cabin_order(cabin):
+        heads = [entries[0][1] for entries in by_cabin_monitor[cabin].values()]
+        return (not any(x.get("recheck_at") for x in heads),
+                all(x.get("last_scanned_at") for x in heads),
+                cabin_priority.get(cabin, 99), cabin)
+    cabins = sorted(by_cabin_monitor, key=cabin_order)
     # A short timed-out pass must not start at the same monitor on every run.
     # Successful items move to the back, while untouched items retain priority.
     monitor_ids = {cabin: sorted(
@@ -1618,14 +1634,21 @@ def run_reserved_scan(remaining=None):
     standard_tasks = [task for task in selected_tasks if task["cabin"] != "first"][:limits["standard"]]
     tasks = interleave_scan_tasks(standard_tasks, first_tasks)
     log("Aktywne monitory: %d, zaległe kombinacje: %d, wybrane elementy: %d, zaplanowane zapytania: %d, limity: %d + %d First" % (len(active), len(all_due_items), len(due_items), len(tasks), limits["standard"], limits["first"]))
+    initial = {"status": "running", "query_count": 0, "due_item_count": due_item_count,
+               "total_queue_count": total_queue_count, "failed_count": 0,
+               **scan_progress(len(all_tasks), len(tasks), 0),
+               "standard_limit": limits["standard"], "first_limit": limits["first"],
+               "blocked": False, "error": None}
+    if os.getenv("WATCHDOG") == "true":
+        initial["sources"] = {"watchdog": True, "google": "running", "at": datetime.now(timezone.utc).isoformat()}
     run = None
     if RESERVED_RUN_ID:
         reserved = api("GET", "scan_runs", params={"id": "eq." + RESERVED_RUN_ID, "select": "*"})
         run = reserved[0] if reserved else None
         if run:
-            api("PATCH", "scan_runs", body={"status": "running", "query_count": 0, "due_count": 0, "due_item_count": due_item_count, "total_queue_count": total_queue_count, "selected_count": 0, "failed_count": 0, "deferred_count": 0, "coverage_percent": 100, "standard_limit": limits["standard"], "first_limit": limits["first"], "blocked": False, "error": None}, params={"id": "eq." + RESERVED_RUN_ID})
+            api("PATCH", "scan_runs", body=initial, params={"id": "eq." + RESERVED_RUN_ID})
     if not run:
-        run = api("POST", "scan_runs", body={"query_count": 0, "due_count": 0, "due_item_count": due_item_count, "total_queue_count": total_queue_count, "selected_count": 0, "failed_count": 0, "deferred_count": 0, "coverage_percent": 100, "status": "running", "standard_limit": limits["standard"], "first_limit": limits["first"], "blocked": False})[0]
+        run = api("POST", "scan_runs", body=initial)[0]
     offers_count = 0
     sent_count = 0
     task_errors = list(sync_errors)
@@ -1768,8 +1791,9 @@ def run_reserved_scan(remaining=None):
                     # hard Google blocks still use the separate break above.
             else:
                 completed_tasks += 1
-            if executed_count % PROGRESS_UPDATE_EVERY == 0:
-                update_scan_progress(run["id"], executed_count, offers_count)
+            if executed_count % PROGRESS_UPDATE_EVERY == 0 or executed_count == len(tasks):
+                update_scan_progress(run["id"], executed_count, offers_count,
+                                     scan_progress(len(all_tasks), len(tasks), completed_tasks))
                 log("Postęp skanu: wykonano %d/%d zaplanowanych zapytań, udane: %d, błędy źródła: %d, oferty: %d" % (
                     executed_count, len(tasks), successful_google_tasks, failed_google_tasks, offers_count))
         # RSS nie zużywa limitu zapytań Google, ale przechodzi ten sam filtr
@@ -1850,7 +1874,8 @@ def run_reserved_scan(remaining=None):
             "deferred_count": deferred_count,
             "coverage_percent": coverage_percent,
             "offer_count": offers_count,
-            "sources": {"google": "blocked" if blocked else "error" if source_unavailable else
+            "sources": {"watchdog": os.getenv("WATCHDOG") == "true",
+                        "google": "blocked" if blocked else "error" if source_unavailable else
                         "partial" if failed_google_tasks or source_capacity_reached else "ok" if successful_google_tasks else "idle",
                         "rss": {name:bool(value.get("ok")) for name,value in rss.FEED_STATUS.items()},
                         "at":datetime.now(timezone.utc).isoformat()},
@@ -1879,7 +1904,7 @@ def run_reserved_scan(remaining=None):
     except ScanSourceRun:
         raise
     except Exception as exc:
-        api("PATCH", "scan_runs", body={"finished_at": datetime.utcnow().isoformat() + "Z", "query_count": executed_count, "offer_count": offers_count, "status": "error", "error": str(exc)[:500]}, params={"id": "eq." + run["id"]})
+        api("PATCH", "scan_runs", body={"finished_at": datetime.utcnow().isoformat() + "Z", "query_count": executed_count, "offer_count": offers_count, **scan_progress(len(all_tasks), len(tasks), completed_tasks), "status": "error", "error": str(exc)[:500]}, params={"id": "eq." + run["id"]})
         raise
 
 

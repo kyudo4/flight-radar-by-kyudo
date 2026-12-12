@@ -1002,37 +1002,22 @@ revoke all on function public.admin_delivery_summary() from public, anon;
 grant execute on function public.admin_delivery_summary() to authenticated;
 
 create or replace function public.complete_telegram_outbox(p_outbox_id uuid)
-returns boolean
-language plpgsql security definer set search_path = public as $$
-declare
-  completed boolean := false;
+returns boolean language plpgsql security definer set search_path=public as $$
+declare receipt public.telegram_outbox;
 begin
-  update public.user_matches matches
-  set notified_at = now(),
-      last_notified_price = outbox.price_pln,
-      notified_generation = outbox.generation,
-      updated_at = now()
-  from public.telegram_outbox outbox
-  where outbox.id = p_outbox_id
-    and outbox.status = 'sending'
-    and matches.id = outbox.match_id;
-
-  if not found then
-    return false;
-  end if;
-
-  update public.telegram_outbox
-  set status = 'sent',
-      sent_at = now(),
-      last_error = null,
-      updated_at = now()
-  where id = p_outbox_id
-    and status = 'sending';
-  completed := found;
-  return completed;
-end;
-$$;
-revoke all on function public.complete_telegram_outbox(uuid) from public, anon, authenticated;
+  select * into receipt from public.telegram_outbox where id=p_outbox_id for update;
+  if not found then return false; end if;
+  if receipt.status='sent' then return true; end if;
+  if receipt.status<>'sending' then return false; end if;
+  update public.telegram_outbox set status='sent',sent_at=coalesce(sent_at,now()),
+    last_error=null,updated_at=now() where id=p_outbox_id returning * into receipt;
+  update public.user_matches set notified_at=receipt.sent_at,last_notified_price=receipt.price_pln,
+    notified_generation=receipt.generation,updated_at=now()
+    where id=receipt.match_id and user_id=receipt.user_id and monitor_id=receipt.monitor_id
+      and (notified_at is null or notified_at<=receipt.sent_at);
+  return true;
+end $$;
+revoke all on function public.complete_telegram_outbox(uuid) from public,anon,authenticated;
 grant execute on function public.complete_telegram_outbox(uuid) to service_role;
 revoke all on function public.preference_verdict_delta(text, text) from public, anon, authenticated;
 revoke all on function public.preference_signal_score(text, integer, integer) from public, anon, authenticated;
@@ -1321,6 +1306,76 @@ create policy monitor_charters_owner_read on public.monitor_charters for select 
 
 -- Task outcomes are overwritten in place. No per-scan history of rejected fares.
 alter table public.monitor_scan_items add column if not exists last_report jsonb;
+-- Owner-scoped queue inspection and single-combination priority requests.
+alter table public.monitor_scan_items add column if not exists recheck_at timestamptz;
+alter table public.monitor_scan_items add column if not exists requested_at timestamptz;
+create or replace function public.radar_route(p_monitor uuid,p_origin text,p_destination text,p_day date)
+returns table (back date,cabin text,checked timestamptz,due timestamptz,report jsonb,priority boolean)
+language sql stable security definer set search_path=public as $$
+  select q.return_date,q.cabin,q.last_scanned_at,q.next_scan_at,q.last_report,q.recheck_at is not null
+  from public.monitor_scan_items q join public.monitors m on m.id=q.monitor_id
+  where m.user_id=auth.uid() and public.is_active_user(m.user_id) and m.id=p_monitor
+    and m.status='active' and q.queue_generation=m.queue_generation
+    and q.origin=p_origin and q.destination=p_destination and q.travel_date=p_day
+  order by q.return_date,q.cabin limit 100
+$$;
+revoke all on function public.radar_route(uuid,text,text,date) from public,anon;
+grant execute on function public.radar_route(uuid,text,text,date) to authenticated;
+
+create or replace function public.radar_recheck(p_match uuid)
+returns text language plpgsql security definer set search_path=public as $$
+declare mid uuid; qid uuid;
+begin
+  select m.id into mid from public.monitors m join public.user_matches x on x.monitor_id=m.id
+  where x.id=p_match and x.visible and x.user_id=auth.uid() and m.user_id=auth.uid()
+    and m.status='active' and public.is_active_user(m.user_id) for update of m;
+  if not found then return 'missing'; end if;
+  select q.id into qid from public.monitor_scan_items q join public.monitors m on m.id=q.monitor_id
+  join public.user_matches x on x.monitor_id=m.id join public.flight_offers f on f.id=x.offer_id
+  where x.id=p_match and m.id=mid and q.queue_generation=m.queue_generation
+    and q.origin=f.origin and q.destination=f.destination and q.travel_date=f.travel_date
+    and q.return_date is not distinct from f.return_date
+    and lower(replace(f.cabin,'_','-'))=lower(replace(q.cabin,'_','-'))
+    and f.travel_date >= (now() at time zone 'Europe/Warsaw')::date
+    and public.offer_matches_monitor_filters(f.id,m.filters) for update of q;
+  if not found then return 'missing'; end if;
+  if exists(select from public.monitor_scan_items where id=qid and recheck_at is not null) then return 'queued'; end if;
+  if exists(select from public.monitor_scan_items where monitor_id=mid and requested_at>now()-interval '10 minutes')
+    then return 'cooldown'; end if;
+  update public.monitor_scan_items set recheck_at=now(),requested_at=now(),next_scan_at=now() where id=qid;
+  update public.monitors set next_scan_at=now() where id=mid;
+  return 'queued';
+end $$;
+revoke all on function public.radar_recheck(uuid) from public,anon;
+grant execute on function public.radar_recheck(uuid) to authenticated;
+
+create or replace function public.radar_clear_request()
+returns trigger language plpgsql set search_path=public as $$
+begin
+  if new.queue_generation is distinct from old.queue_generation then
+    new.requested_at=null;
+    new.recheck_at=null;
+  elsif new.last_scanned_at is distinct from old.last_scanned_at or new.last_report ? 'failed' then
+    new.recheck_at=null;
+  end if;
+  return new;
+end $$;
+revoke all on function public.radar_clear_request() from public,anon,authenticated;
+drop trigger if exists clear_radar_request on public.monitor_scan_items;
+create trigger clear_radar_request before update of queue_generation,last_scanned_at,last_report
+  on public.monitor_scan_items for each row execute function public.radar_clear_request();
+
+create or replace function public.radar_delivery(p_ids uuid[])
+returns table(match_id uuid,price int,state text,delivered timestamptz)
+language sql stable security definer set search_path=public as $$
+  select o.match_id,o.price_pln,case when o.sent_at is not null then 'sent' else o.status end,o.sent_at
+  from public.telegram_outbox o
+  where o.user_id=auth.uid() and public.is_active_user(o.user_id)
+    and o.match_id=any(p_ids[1:100]) and o.dedupe_key not like 'obsolete:%'
+  order by o.created_at desc,o.id desc limit 500
+$$;
+revoke all on function public.radar_delivery(uuid[]) from public,anon;
+grant execute on function public.radar_delivery(uuid[]) to authenticated;
 
 create or replace function public.clear_radar_report()
 returns trigger language plpgsql set search_path = public as $$
@@ -1433,6 +1488,9 @@ create or replace function public.claim_telegram_outbox(p_limit integer default 
 returns setof public.telegram_outbox
 language plpgsql security definer set search_path = public as $$
 begin
+  -- Repair accepted deliveries without ever claiming them for another send.
+  perform public.complete_telegram_outbox(o.id) from public.telegram_outbox o
+    where o.status='sending' and o.sent_at is not null order by o.sent_at limit 100;
   return query
   with candidates as (
     select o.id, exists(
@@ -1450,7 +1508,7 @@ begin
     ) as valid
     from public.telegram_outbox o
     where (o.status in ('pending','retry') and o.available_at<=now())
-       or (o.status='sending' and o.updated_at<=now()-interval '15 minutes')
+       or (o.status='sending' and o.sent_at is null and o.updated_at<=now()-interval '15 minutes')
     order by o.available_at,o.created_at,o.id
     limit greatest(1,least(coalesce(p_limit,50),200))
     for update of o skip locked
@@ -1670,6 +1728,13 @@ as $$
   from public.user_matches matches
   join public.monitors monitor on monitor.id = matches.monitor_id
   join public.flight_offers offer on offer.id = matches.offer_id
+  cross join lateral (
+    select case when offer.return_date is null then offer.duration_minutes
+      when offer.raw->>'outbound_duration_h' ~ '^[0-9]{1,4}([.][0-9]+)?$'
+       and offer.raw->>'return_duration_h' ~ '^[0-9]{1,4}([.][0-9]+)?$'
+      then 60*((offer.raw->>'outbound_duration_h')::numeric+(offer.raw->>'return_duration_h')::numeric)
+      end as minutes
+  ) journey
   left join public.radar_bookmarks b on b.match_id=matches.id and b.user_id=matches.user_id
   where (p_monitor is null or matches.monitor_id=p_monitor)
     and (not p_saved or b.match_id is not null)
@@ -1696,6 +1761,8 @@ as $$
           or (offer.verification_status='verified' and offer.last_seen_at<=now()-interval '24 hours')))
     )
   order by
+    case when p_sort = 'fastest' then nullif(journey.minutes,0) end asc nulls last,
+    case when p_sort = 'value' then offer.price_pln + 50*nullif(journey.minutes,0)/60 end asc nulls last,
     case when p_sort = 'price' then offer.price_pln end asc nulls last,
     case when p_sort = 'stars' then matches.stars end desc nulls last,
     case when p_sort = 'newest' then matches.updated_at end desc nulls last,
@@ -1715,6 +1782,9 @@ create table if not exists radar_private.timer (
   ticket uuid, tick timestamptz, dispatched timestamptz, delivery timestamptz, outcome text
 );
 insert into radar_private.timer(singleton) values(true) on conflict do nothing;
+alter table radar_private.timer add column if not exists request_id bigint;
+alter table radar_private.timer add column if not exists last_http int;
+alter table radar_private.timer add column if not exists last_attempt timestamptz;
 revoke all on radar_private.timer from public,anon,authenticated;
 
 create or replace function public.consume_radar_tick(p_ticket uuid)
@@ -1733,7 +1803,7 @@ begin
          and (m.next_scan_at is null or m.next_scan_at<=now() or exists(
           select from public.monitor_scan_items q where q.monitor_id=m.id and q.next_scan_at<=now()
           and q.queue_generation=m.queue_generation))) then
-    update radar_private.timer set dispatched=now(),outcome='scan' where singleton;
+    update radar_private.timer set dispatched=now(),last_attempt=now(),last_http=null,outcome='scan' where singleton;
     return 'scan';
   end if;
   if coalesce(t.delivery,'epoch')<now()-interval '25 minutes' and exists(
@@ -1752,11 +1822,18 @@ returns jsonb language plpgsql stable security definer set search_path=public as
 begin
   if not public.is_admin() then raise exception 'Brak uprawnień'; end if;
   return jsonb_build_object(
-    'timer',(select jsonb_build_object('tick',tick,'last_scan_request',dispatched,'waiting',ticket is not null) from radar_private.timer),
+    'timer',(select jsonb_build_object('tick',tick,'last_scan_request',last_attempt,'last_http',last_http,
+      'scan_start',(select min(started_at) from public.scan_runs where started_at>=last_attempt and sources->>'watchdog'='true'),
+      'waiting',ticket is not null) from radar_private.timer),
+    'source_history',(select coalesce(jsonb_agg(history.sources),'[]') from (
+        select sources from public.scan_runs where sources is not null order by started_at desc limit 10
+    ) history),
     'sources',(select sources from public.scan_runs where sources is not null order by started_at desc limit 1),
     'charters',(select checked_at from public.charter_catalog where id=1),
     'rows',(select coalesce(jsonb_agg(to_jsonb(rowdata)),'[]') from (
       select m.user_id,m.id,m.name,m.created_at,
+        (select count(*) from public.monitor_scan_items q where q.monitor_id=m.id
+          and q.queue_generation=m.queue_generation and q.next_scan_at<=now()) as due,
         (select max(q.last_scanned_at) from public.monitor_scan_items q where q.monitor_id=m.id and q.queue_generation=m.queue_generation) as checked,
         (select count(*) from public.monitor_scan_items q where q.monitor_id=m.id and q.queue_generation=m.queue_generation) as total,
         (select count(*) from public.monitor_scan_items q where q.monitor_id=m.id and q.queue_generation=m.queue_generation

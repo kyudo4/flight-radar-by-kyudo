@@ -137,6 +137,38 @@ alter table public.telegram_outbox add column sent_at timestamptz;
 create function public.is_admin() returns boolean language sql stable as $$ select exists(select from public.profiles where id=auth.uid() and role='admin') $$;
 \ir ../supabase/migrations/20261212000400_radar_dashboard.sql
 \ir ../supabase/migrations/20261212000500_scope_radar_timer.sql
+alter table public.user_matches add column if not exists last_notified_price integer,
+  add column if not exists notified_generation bigint;
+\ir ../supabase/migrations/20261212000600_radar_feedback.sql
+
+-- Exercise real clock SQL against an offline transport. No outgoing requests.
+begin;
+create schema net;
+create table net._http_response(id bigint,status_code int);
+create function net.http_post(url text,headers jsonb,body jsonb,timeout_milliseconds int)
+returns bigint language sql as $$ select 321::bigint $$;
+create schema cron;
+create function cron.schedule(text,text,text) returns int language sql as $$ select 1 $$;
+\set clock_sql `sed '/^create extension/d' ../supabase/radar_timer.sql`
+:clock_sql
+do $$ begin
+ update radar_private.timer set outcome='scan', dispatched=now(),request_id=123 where singleton;
+ insert into net._http_response values (123,502);
+ perform radar_private.wake_radar();
+ if not exists(select from radar_private.timer where dispatched is null and last_http=502 and request_id=321)
+ then raise exception 'failed dispatch did not release'; end if;
+ update radar_private.timer set outcome='scan', dispatched=now() where singleton;
+ insert into net._http_response values (321,204);
+ perform radar_private.wake_radar();
+ if exists(select from radar_private.timer where dispatched is not null)
+ then raise exception 'accepted but not started'; end if;
+ update radar_private.timer set outcome='scan', dispatched=now() where singleton;
+ insert into public.scan_runs(started_at,sources) values(now(),'{"watchdog":true}');
+ perform radar_private.wake_radar();
+ if exists(select from radar_private.timer where dispatched is null)
+ then raise exception 'started scanner must not be replayed'; end if;
+end $$;
+rollback;
 
 insert into public.profiles(id) values ('00000000-0000-0000-0000-000000000001');
 insert into public.monitors(id, user_id, filters) values (
@@ -234,6 +266,24 @@ begin
  if not exists(select from public.radar_offers(p_saved=>true,p_monitor=>m,p_day=>current_date+10) where bookmarked)
  or exists(select from public.radar_offers(p_monitor=>gen_random_uuid())) then raise exception 'filtered paging'; end if;
  if not exists(select from public.radar_overview() where cheapest=1200 and offers=1) then raise exception 'overview'; end if;
+ update public.monitor_scan_items set destination='AGA',travel_date=current_date+10 where id=q;
+ if public.radar_recheck(gen_random_uuid()) is distinct from 'missing' then raise exception 'missing match'; end if;
+ if public.radar_recheck(x) is distinct from 'queued' then raise exception 'recheck not queued'; end if;
+ if not exists(select from public.radar_route(m,'WAW','AGA',current_date+10) where priority)
+ then raise exception 'targeted recheck'; end if;
+ perform public.finish_radar_task(jsonb_build_array(jsonb_build_object('id',q,'generation',0,'report','{}'::jsonb)),false,now()+interval '1 second');
+ if public.radar_recheck(x) is distinct from 'cooldown' then raise exception 'recheck cooldown'; end if;
+ update public.flight_offers set duration_minutes=1200 where id=f;
+ insert into public.flight_offers(id,route,origin,destination,travel_date,cabin,price_pln,duration_minutes)
+ values(u,'WAW → AGA','WAW','AGA',current_date+11,'ECONOMY',1300,600);
+ insert into public.user_matches(id,user_id,monitor_id,offer_id) values(u,u,m,u);
+ if (select offer_id from public.radar_offers(p_limit=>1,p_sort=>'price')) is distinct from f
+ or (select offer_id from public.radar_offers(p_limit=>1,p_sort=>'fastest')) is distinct from u
+ or (select offer_id from public.radar_offers(p_limit=>1,p_sort=>'value')) is distinct from u
+ then raise exception 'sort before pagination'; end if;
+ delete from public.user_matches where id=u;
+ delete from public.flight_offers where id=u;
+ update public.monitors set next_scan_at=now() where id=m;
  if public.consume_radar_tick(gen_random_uuid()) is not null then raise exception 'invalid timer'; end if;
  update radar_private.timer set ticket=u,tick=now()-interval '4 minutes' where singleton;
  if public.consume_radar_tick(u) is not null then raise exception 'expired timer accepted'; end if;
@@ -251,9 +301,13 @@ begin
  if public.consume_radar_tick(u) is distinct from 'idle' then raise exception 'timer ignored cooldown'; end if;
  execute 'create or replace function auth.uid() returns uuid language sql stable as $uid$ select null::uuid $uid$';
  if (select count(*) from public.claim_telegram_outbox())<>1 then raise exception 'invalid service delivery gate'; end if;
+ update public.telegram_outbox set sent_at=now(),updated_at=now()-interval '16 minutes' where status='sending';
+ if exists(select from public.claim_telegram_outbox()) then raise exception 'sent alert replayed'; end if;
  execute format('create or replace function auth.uid() returns uuid language sql stable as $uid$ select %L::uuid $uid$',u);
  if (select count(*) from public.telegram_outbox where dedupe_key like 'obsolete:%')<>2
  then raise exception 'obsolete notices still block fresh alerts'; end if;
+ if not exists(select from public.radar_delivery(array[x]) where state='sent' and price=1200)
+ then raise exception 'missing receipt'; end if;
  update public.flight_offers set last_seen_at=now()-interval '25 hours' where id=f;
  if exists(select from public.get_my_offer_matches()) or not exists(select from public.get_my_offer_matches(p_freshness=>'stale'))
  then raise exception 'stale price classification failed'; end if;

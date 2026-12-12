@@ -31,6 +31,21 @@
 .airport-picker{position:relative;min-width:0}.airport-selected{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px}.airport-selected:empty{display:none}.airport-chip{display:inline-flex;align-items:center;gap:5px;max-width:100%;padding:5px 8px;border-radius:8px;background:var(--accent2);color:var(--text-accent,var(--accent));font-size:12px;font-weight:800}.airport-chip button{padding:0;background:transparent;color:inherit;font-size:16px;line-height:1}.airport-suggestions{position:absolute;z-index:20;left:0;right:0;top:calc(100% + 4px);display:grid;gap:3px;max-height:220px;overflow-y:auto;padding:5px;border:1px solid var(--line);border-radius:10px;background:var(--card);box-shadow:0 12px 28px rgba(20,33,61,.18)}.airport-suggestions button{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;padding:9px 10px;border-radius:7px;background:transparent;color:var(--ink);text-align:left}.airport-suggestions button:hover,.airport-suggestions button:focus{background:var(--accent2);outline:none}.airport-suggestions button span{flex:0 0 auto;color:var(--muted);font-size:11px;font-weight:800;letter-spacing:.04em}
 #monitorQueryEstimate{margin:0}
 #monitorQueryEstimate:empty{display:none}
+.route-check,.delivery-note,.price-check{margin:10px 0;color:var(--muted);font-size:13px;overflow-wrap:anywhere}
+.route-check summary,.delivery-note summary{font-weight:700;cursor:pointer;color:var(--text-accent,var(--accent))}
+.route-fields,.radar-metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:12px 0}
+.route-fields select,.radar-metrics>div{background:var(--card);border:1px solid var(--line);border-radius:10px;color:var(--ink);padding:10px;font-size:13px}
+.route-fields select{display:block;width:100%;margin-top:5px}
+.route-fields button{justify-self:start;grid-column:1/-1}
+.radar-metrics strong{display:block;font-size:21px}
+.price-check{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.price-check button{padding:7px 10px;font-size:12px}
+.delivery-note>div{margin-top:5px}
+@media(max-width:620px){
+  .route-fields,.radar-metrics{grid-template-columns:minmax(0,1fr)}
+  .radar-metrics>div{display:flex;align-items:center;gap:12px}
+  .radar-metrics strong{min-width:4em;font-size:16px}
+}
 dialog{max-height:calc(100dvh - 24px);overflow:hidden}
 dialog form{display:grid;gap:14px;max-height:calc(100dvh - 24px);overflow-y:auto}
 dialog .form-grid{margin-top:0}

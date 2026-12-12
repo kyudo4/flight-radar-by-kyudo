@@ -2,6 +2,7 @@
 
 import json
 import os
+import time
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta
@@ -65,6 +66,23 @@ def _finish(row, *, status, error=None):
         params={"id": "eq." + row["id"], "status": "eq.sending"})
 
 
+def acknowledge(row):
+    """After Telegram confirms a send, only retry the database operation."""
+    for delay in (0, 1, 3):
+        if delay:
+            time.sleep(delay)
+        try:
+            if api("POST", "rpc/complete_telegram_outbox", body={"p_outbox_id": row["id"]}) is True:
+                return
+        except Exception:
+            pass
+    # The next delivery worker repairs receipts before claiming more messages.
+    # A conditional PATCH cannot reopen a row if an earlier commit succeeded.
+    api("PATCH", "telegram_outbox",
+        body={"sent_at": datetime.utcnow().isoformat() + "Z"},
+        params={"id": "eq." + row["id"], "status": "eq.sending", "sent_at": "is.null"})
+
+
 def deliver_pending(limit=50):
     """Claim and deliver a bounded batch. Returns aggregate delivery counts."""
     rows = api("POST", "rpc/claim_telegram_outbox", body={"p_limit": limit})
@@ -80,17 +98,19 @@ def deliver_pending(limit=50):
             })
             if not response or not response.get("ok"):
                 raise RuntimeError(str((response or {}).get("description") or "Telegram nie potwierdził wysłania"))
-            completed = api("POST", "rpc/complete_telegram_outbox",
-                            body={"p_outbox_id": row["id"]})
-            if completed is not True:
-                raise RuntimeError("Nie udało się atomowo oznaczyć alertu jako wysłanego")
-            result["sent"] += 1
         except Exception as exc:
             error = str(exc)[:300]
             attempts = int(row.get("attempts") or 1)
             status = "dead" if attempts >= MAX_ATTEMPTS else "retry"
             _finish(row, status=status, error=error)
             result["retried" if status == "retry" else "dead"] += 1
+            continue
+        result["sent"] += 1
+        try:
+            acknowledge(row)
+        except Exception:
+            result["unrecorded"] = result.get("unrecorded", 0) + 1
+            print("Telegram potwierdził wysyłkę, ale baza nie zapisała potwierdzenia.")
     return result
 
 

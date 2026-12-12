@@ -8,6 +8,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scanner"))
 import friends_scanner as scanner
 import radar_notices as notices
+import telegram_delivery as delivery
 
 
 class RadarTests(unittest.TestCase):
@@ -28,6 +29,28 @@ class RadarTests(unittest.TestCase):
             params=api.call_args.kwargs["params"]
             self.assertEqual(params["last_report->>failed"],"eq.1")
             self.assertNotIn("or",params)
+
+    def test_progress_counts_only_finished_unique_queries(self):
+        self.assertEqual(scanner.scan_progress(80, 40, 0)["coverage_percent"], 0)
+        self.assertEqual(scanner.scan_progress(80, 40, 20), {
+            "due_count":80, "selected_count":40, "deferred_count":60, "coverage_percent":25})
+
+    def test_recheck_precedes_refresh(self):
+        base = dict(origin="WAW",destination="BKK",travel_date="2027-01-30",cabin="economy",
+                    monitor_id="m",last_scanned_at="2026-12-10")
+        requested = dict(base, recheck_at="2026-12-11",travel_date="2027-01-31")
+        self.assertEqual(scanner.select_scan_items([base, requested], 1, 0), [requested])
+
+    def test_confirmed_telegram_never_reenters_send_retry_on_database_timeout(self):
+        row = dict(id="r", chat_id="test", message_text="test")
+        with patch.object(delivery, "api", side_effect=[[row], TimeoutError(), False, False, [row]]) as api, \
+                patch.object(delivery, "telegram", return_value={"ok":True}) as send, \
+                patch.object(delivery.time, "sleep"):
+            result = delivery.deliver_pending()
+        send.assert_called_once()
+        self.assertEqual(result["sent"], 1)
+        self.assertEqual(result["retried"], 0)
+        self.assertEqual(set(api.call_args.kwargs["body"]), {"sent_at"})
 
     def test_slow_query_spends_more_time_and_shared_work_runs_once(self):
         tasks = [dict(user_ids=list(u), monitor_ids=list(u)) for u in ("A","A","B","B","AB")]

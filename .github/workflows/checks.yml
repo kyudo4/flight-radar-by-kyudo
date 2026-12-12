@@ -58,4 +58,5 @@ jobs:
       - name: Verify database retention and learning contract
         env:
           PGPASSWORD: postgres
-        run: psql -h 127.0.0.1 -U postgres -d postgres -f tests/sql_database_contract.sql
+        working-directory: tests
+        run: psql -h 127.0.0.1 -U postgres -d postgres -f sql_database_contract.sql

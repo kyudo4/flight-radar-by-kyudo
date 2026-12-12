@@ -40,13 +40,18 @@ window.supabase={createClient(){return {
       then(ok,err){return Promise.resolve({data:data[table],error:null}).then(ok,err)}}; return q;
   },
   async rpc(name,p){
+    if(name==="radar_route") return {data:[{cabin:"economy",report:{matched:1,budget:4},priority:true}]};
+    if(name==="radar_delivery") return {data:[{match_id:"match",state:"sent",price:1300,delivered:"2026-12-12T10:00:00Z"}]};
+    if(name==="radar_recheck" && p.p_match==="match") return {data:"queued"};
+    if(name==="radar_admin") return {data:{rows:[{user_id:"owner",found:1,total:8,recent:5,due:3}],
+        timer:{tick:"2026-12-12T12:00:00Z",last_scan_request:"2026-12-12T11:50:00Z",scan_start:"2026-12-12T11:51:00Z"}}};
     if(name==="radar_overview")return {data:[{monitor_id:"m",offers:1,cheapest:1300,calendar:[{day:"2027-01-30",best:1300}]}]};
     if(name==="radar_bookmark"){ window.saved=p.p_saved; return {data:true}; }
     if(name==="radar_offers" || name==="get_my_offer_matches"){
     window.testQueries.push(p.p_query); document.documentElement.dataset.lastQuery=p.p_query;
     if(p.p_monitor==="m" && (!p.p_saved || window.saved)) return {data:[{
       match_id:"match",monitor_id:"m",offer_id:"o",bookmarked:window.saved,route:"WAW → HKT",
-      total_count:1,other_min:1590,stars:5,price_pln:1300,airline_name:"Test",cabin:"ECONOMY",
+      total_count:1,other_min:1590,stars:5,price_pln:1300,airline_name:"Test",cabin:"ECONOMY",source:"Google Flights",
       travel_date:"2027-01-30",verification_status:"verified",last_seen_at:"2026-12-12T10:00:00Z"}]};
     if(p.p_query==="Bangkok") await new Promise(resolve=>window.releaseFirst=resolve);
   } return {data:name==="get_monitor_scan_progress"?{total_count:9,recent_count:4,scanned_count:5,
@@ -95,7 +100,12 @@ def run():
             expect(page.locator("#monitorOriginsSuggestions")).to_contain_text("GDN")
             assert page.locator("#monitorDialog").evaluate("el=>el.scrollWidth<=el.clientWidth")
             page.locator("#cancelDialog").click()
-            report = page.locator("#monitorList details").first
+            diagnostic = page.locator("#monitorList .route-check").first
+            diagnostic.locator("summary").click()
+            diagnostic.locator("[data-diagnose]").click()
+            expect(diagnostic).to_contain_text("Dopasowania: 1")
+            expect(diagnostic).to_contain_text("cena: 4")
+            report = page.locator("#monitorList details.scan-error-details").first
             report.locator("summary").click()
             expect(report).to_contain_text("Sprawdzone w 24 h: 4 z 9")
             expect(report).to_contain_text("cena: 7")
@@ -104,6 +114,11 @@ def run():
             page.locator("[data-open-monitor=m]").click()
             expect(page.locator("#offerMonitor")).to_have_value("m")
             expect(page.locator("#offerList")).to_contain_text("Najtańszy inny termin")
+            expect(page.locator("[data-age]")).to_contain_text("2 godz. temu")
+            expect(page.locator(".delivery-note")).to_contain_text("wysłano")
+            page.locator("[data-recheck]").click()
+            expect(page.locator(".price-check")).to_contain_text("Dodano priorytet")
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             page.locator("#fareCalendar summary").click()
             page.locator("[data-day]").first.click()
             expect(page.locator("[data-day]")).to_have_attribute("aria-pressed","true")
@@ -154,6 +169,9 @@ def run():
             page.route("https://test.supabase.co/functions/v1/admin-scan",intercept_scan)
             page.goto("https://radar.test/")
             page.locator("#adminTab").click()
+            expect(page.locator("#adminHealth")).to_contain_text("start potwierdzony")
+            expect(page.locator(".radar-metrics")).to_contain_text("1/1")
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             expect(page.locator("#scanUpgrade")).to_be_visible(visible=not enabled)
             for button, full, failed in (("scanDueButton",False,False),("scanErrorsButton",False,True),("scanFullButton",True,False)):
                 control = page.locator("#"+button)
