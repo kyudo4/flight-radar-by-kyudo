@@ -136,6 +136,7 @@ alter table public.scan_runs add column status text, add column finished_at time
 alter table public.telegram_outbox add column sent_at timestamptz;
 create function public.is_admin() returns boolean language sql stable as $$ select exists(select from public.profiles where id=auth.uid() and role='admin') $$;
 \ir ../supabase/migrations/20261212000400_radar_dashboard.sql
+\ir ../supabase/migrations/20261212000500_scope_radar_timer.sql
 
 insert into public.profiles(id) values ('00000000-0000-0000-0000-000000000001');
 insert into public.monitors(id, user_id, filters) values (
@@ -234,13 +235,20 @@ begin
  or exists(select from public.radar_offers(p_monitor=>gen_random_uuid())) then raise exception 'filtered paging'; end if;
  if not exists(select from public.radar_overview() where cheapest=1200 and offers=1) then raise exception 'overview'; end if;
  if public.consume_radar_tick(gen_random_uuid()) is not null then raise exception 'invalid timer'; end if;
- update radar_private.timer set ticket=u,tick=now();
+ update radar_private.timer set ticket=u,tick=now()-interval '4 minutes' where singleton;
+ if public.consume_radar_tick(u) is not null then raise exception 'expired timer accepted'; end if;
+ update radar_private.timer set ticket=u,tick=now() where singleton;
  if public.consume_radar_tick(u) is distinct from 'scan' or public.consume_radar_tick(u) is not null then raise exception 'timer replay'; end if;
  update public.profiles set role='admin' where id=u;
  if public.radar_admin()->'rows' is null then raise exception 'admin'; end if;
  update public.profiles set role='user' where id=u;
  insert into public.telegram_outbox(user_id,monitor_id,match_id,chat_id,generation,price_pln)
  values(u,m,x,'test',0,1200),(u,m,x,'test',1,1200),(u,m,x,'test',0,900);
+ update public.telegram_outbox set available_at=now()-interval '16 minutes' where match_id=x;
+ update radar_private.timer set ticket=u,tick=now() where singleton;
+ if public.consume_radar_tick(u) is distinct from 'delivery' then raise exception 'missed delivery'; end if;
+ update radar_private.timer set ticket=u,tick=now() where singleton;
+ if public.consume_radar_tick(u) is distinct from 'idle' then raise exception 'timer ignored cooldown'; end if;
  execute 'create or replace function auth.uid() returns uuid language sql stable as $uid$ select null::uuid $uid$';
  if (select count(*) from public.claim_telegram_outbox())<>1 then raise exception 'invalid service delivery gate'; end if;
  execute format('create or replace function auth.uid() returns uuid language sql stable as $uid$ select %L::uuid $uid$',u);

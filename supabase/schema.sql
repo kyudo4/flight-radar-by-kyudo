@@ -1733,13 +1733,13 @@ begin
          and (m.next_scan_at is null or m.next_scan_at<=now() or exists(
           select from public.monitor_scan_items q where q.monitor_id=m.id and q.next_scan_at<=now()
           and q.queue_generation=m.queue_generation))) then
-    update radar_private.timer set dispatched=now(),outcome='scan';
+    update radar_private.timer set dispatched=now(),outcome='scan' where singleton;
     return 'scan';
   end if;
   if coalesce(t.delivery,'epoch')<now()-interval '25 minutes' and exists(
     select from public.telegram_outbox where (status in ('pending','retry') and available_at<now()-interval '15 minutes')
        or (status='sending' and updated_at<now()-interval '20 minutes')) then
-    update radar_private.timer set delivery=now(),outcome='delivery';
+    update radar_private.timer set delivery=now(),outcome='delivery' where singleton;
     return 'delivery';
   end if;
   return 'idle';

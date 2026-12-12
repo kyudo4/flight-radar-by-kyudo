@@ -1,4 +1,5 @@
 import sys
+import re
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -11,6 +12,15 @@ import radar_notices as notices
 
 class RadarTests(unittest.TestCase):
     now = datetime(2026, 12, 12, tzinfo=timezone.utc)
+
+    def test_timer_updates_satisfy_supabase_safe_updates(self):
+        root = Path(__file__).resolve().parents[1] / "supabase"
+        for path in (root / "schema.sql", root / "radar_timer.sql",
+                     root / "migrations/20261212000500_scope_radar_timer.sql"):
+            updates = re.findall(r"update\s+radar_private\.timer\b[^;]*", path.read_text(), re.I)
+            self.assertTrue(updates, path)
+            for statement in updates:
+                self.assertRegex(statement.lower(), r"\bwhere\b", path.name)
 
     def test_failed_only_is_not_a_full_pass(self):
         with patch.dict(scanner.os.environ,{"FAILED_ONLY":"true"}), patch.object(scanner,"api",return_value=[]) as api:

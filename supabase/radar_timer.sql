@@ -7,7 +7,7 @@ declare nonce uuid := gen_random_uuid();
 begin
   update public.monitors set status='expired'
     where status in ('active','paused') and expires_at<(now() at time zone 'Europe/Warsaw')::date;
-  update radar_private.timer set ticket=nonce,tick=now();
+  update radar_private.timer set ticket=nonce,tick=now() where singleton;
   perform net.http_post(
     url:='https://__PROJECT_REF__.supabase.co/functions/v1/radar-clock',
     headers:='{"Content-Type":"application/json"}'::jsonb,
