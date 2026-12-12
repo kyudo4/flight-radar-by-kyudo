@@ -43,7 +43,9 @@ dalszego lotu w Google na przebieg. Wymaga tego samego lotniska i 4–24 h na sa
 przesiadkę; budżet, czas od startu do celu i limit przesiadek dotyczą całej propozycji.
 Bez potwierdzonego dolotu pokazuje wyłącznie koszt pierwszego biletu i link do szukania drugiego.
 Publiczna lista biura nie gwarantuje klasy taryfy ani nie rezerwuje miejsc. Dlatego czartery
-są osobnymi propozycjami na stronie i nie uruchamiają Telegramu jako potwierdzone alerty.
+są osobnymi propozycjami na stronie i w Telegramie. Wysyłamy tylko wycenione dopasowania
+z ostatnich 12 godzin, nigdy same inspiracje. Powtórki wymagają spadku ceny według progu monitora.
+ITAKA, TUI i KAYAK to linki do ręcznego porównania, nie źródła automatycznych alertów.
 Dla monitora **tam i z powrotem** oba loty czarterowe muszą być wycenione osobno,
 łączyć te same dwa lotniska w przeciwnych kierunkach i pasować do obu okien dat.
 Budżet dotyczy sumy, a ograniczenie czasu i wykluczenia linii każdego rejsu osobno.
@@ -131,9 +133,13 @@ Wyniki i ustawienia nie są zapisywane w repozytorium.
 - maksymalny czas i liczba przesiadek są sprawdzane przed zapisem dopasowania;
 - zakres wylotu oraz — przy podróży tam i z powrotem — zakres powrotu może obejmować
   maksymalnie 14 dni kalendarzowych, aby ograniczyć liczbę zapytań;
-- drugi termin tej samej trasy i linii nie trafia do panelu ani Telegrama, jeśli
-  nie jest tańszy od wcześniejszej ceny; nowa linia jest traktowana jako nowe
-  dopasowanie;
+- inny termin tej samej trasy i linii jest osobnym dopasowaniem;
+- panel pokazuje pokrycie z ostatnich 24 godzin i ostatni wynik każdej kombinacji.
+  Po zmianie generacji poprzednie statystyki odrzuceń są zerowane;
+- po limicie czasu skan planowy może raz wznowić pracę w ramach pozostałego limitu,
+  gdy ukończył co najmniej 5 zadań, co najmniej 90% prób się udało i źródło nie zgłasza blokady.
+  Osobna kontrola przy dostawie alertów wykrywa zaległości po 95 minutach lub brak skanu
+  przez 8 godzin i próbuje zarezerwować skan. Oba harmonogramy zależą od GitHub Actions;
 - ponowny alert tej samej oferty wymaga spadku ceny o próg zapisany przez
   użytkownika (domyślnie 10%);
 - Telegram wysyła wszystkie oferty spełniające filtry monitora — rating

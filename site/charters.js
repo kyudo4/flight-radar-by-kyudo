@@ -124,7 +124,7 @@ window.FlightCharters = (() => {
         let note = !id ? "Możesz przejrzeć kierunki Rainbow poniżej." : !data
           ? "Nie ma jeszcze świeżego odczytu dla tych ustawień."
           : `Sprawdzono: ${new Date(data.checked_at).toLocaleString("pl-PL")}. ${data.partial ? "Sprawdzono część tras. " : ""}${items.length ? "" : "Nie znaleziono propozycji w sprawdzonych trasach. "}`;
-        if (id) note += " To propozycje czarterowe, nie alerty na Telegram: biuro nie potwierdza klasy kabiny w tym zestawieniu.";
+        if (id) note += " Na Telegram trafiają tylko dopasowane czartery z ceną całej trasy. Klasa kabiny nie jest potwierdzona.";
         $("charterState").textContent = note;
         $("charterList").replaceChildren(...items.map(x => card(x, airport)));
         if (!items.length) $("charterIdeas").open = true;

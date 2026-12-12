@@ -1621,7 +1621,7 @@ class FlightRadarRegressionTests(unittest.TestCase):
         self.assertIn("suggestions.onpointerdown = chooseSuggestion", app)
         self.assertIn("event.preventDefault();", app)
         self.assertIn("Zakres dat: maksymalnie 14 dni.", app)
-        self.assertIn('app.js?v=20261212-1', html)
+        self.assertIn('app.js?v=20261212-4', html)
 
     def test_personal_radar_queries_are_explicitly_scoped_to_current_user(self):
         app = (ROOT / "site" / "app.js").read_text()
@@ -1695,12 +1695,13 @@ class FlightRadarRegressionTests(unittest.TestCase):
         self.assertIn("MAX_SCAN_RUNTIME_SECONDS", source)
         self.assertIn("update_scan_progress", source)
         self.assertIn("runtime_limit_reached", source)
-        self.assertIn("timeout-minutes: 25", workflow)
+        self.assertIn("timeout-minutes: 50", workflow)
+        self.assertIn("ALLOW_SCAN_CONTINUATION", workflow)
         self.assertIn('MAX_SCAN_RUNTIME_SECONDS: "1200"', workflow)
         self.assertIn('cron: "17 */6 * * *"', workflow)
         self.assertIn('cron: "47 * * * *"', workflow)
-        self.assertIn("github.event.schedule == '47 * * * *' && '400' || '800'", workflow)
-        self.assertIn("github.event.schedule == '47 * * * *' && '30' || '150'", workflow)
+        self.assertIn("(github.event.schedule == '47 * * * *' || github.event.schedule == '*/15 * * * *') && '400' || '800'", workflow)
+        self.assertIn("(github.event.schedule == '47 * * * *' || github.event.schedule == '*/15 * * * *') && '30' || '150'", workflow)
         readme = (ROOT / "README.md").read_text()
         self.assertIn("800 + 150", readme)
         self.assertIn("cogodzinny retry", readme)
@@ -1841,7 +1842,7 @@ class FlightRadarRegressionTests(unittest.TestCase):
         self.assertIn(".eq('id', matchId).eq('user_id', connection.data.user_id)", webhook)
         self.assertNotIn("Access-Control-Allow-Origin", webhook)
         self.assertIn("telegram_io.process_link_updates(api, telegram, TG_TOKEN)", scanner_source)
-        main_source = scanner_source.split("def main():", 1)[1]
+        main_source = scanner_source.split("def main(remaining=None):", 1)[1]
         self.assertNotIn("process_link_updates()", main_source)
 
     def test_telegram_feedback_polling_is_only_a_webhook_fallback(self):
@@ -1980,7 +1981,7 @@ class FlightRadarRegressionTests(unittest.TestCase):
 
     def test_frontend_bumps_script_cache_after_markup_change(self):
         html = (ROOT / "site" / "index.html").read_text()
-        self.assertIn('app.js?v=20261212-1', html)
+        self.assertIn('app.js?v=20261212-4', html)
         self.assertIn('styles.css?v=20261212-2', html)
 
     def test_frontend_uses_bounded_owner_scoped_history_rpc(self):
@@ -2020,7 +2021,8 @@ class FlightRadarRegressionTests(unittest.TestCase):
         for source in (migration, schema):
             self.assertIn("filters_changed_at", source)
             self.assertIn("mark_monitor_filters_changed", source)
-        self.assertIn("baseline_after=monitor.get(\"filters_changed_at\")", (ROOT / "scanner" / "friends_scanner.py").read_text())
+        self.assertIn('filter_baseline = monitor.get("filters_changed_at")', (ROOT / "scanner" / "friends_scanner.py").read_text())
+        self.assertIn('offer_seen_after_filter_change(old_offer, filter_baseline)', (ROOT / "scanner" / "friends_scanner.py").read_text())
 
     def test_round_trip_server_results_cannot_be_marked_purchase_verified(self):
         source = (ROOT / "scanner" / "gflights.py").read_text()
@@ -2114,7 +2116,7 @@ class FlightRadarRegressionTests(unittest.TestCase):
     def test_default_offer_view_requires_full_verification(self):
         app = (ROOT / "site" / "app.js").read_text()
         migration = (ROOT / "supabase" / "migrations" / "20260806000100_strict_current_offer_filter.sql").read_text()
-        self.assertIn('function isOfferVerified(offer) { return offer.verification_status === "verified"; }', app)
+        self.assertIn('offer.verification_status === "verified" && Date.parse(offer.last_seen_at)', app)
         self.assertIn('freshness === "fresh" && !verified', app)
         self.assertIn("p_freshness = 'fresh' and offer.verification_status = 'verified'", migration)
 
@@ -2399,8 +2401,9 @@ class FlightRadarRegressionTests(unittest.TestCase):
     def test_admin_warns_when_scheduled_scans_are_overdue(self):
         app = (ROOT / "site" / "app.js").read_text()
         styles = (ROOT / "site" / "styles.css").read_text()
-        self.assertIn("8 * 60 * 60 * 1000", app)
-        self.assertIn("Automatyczne skany nie wykonały się od ponad 8 godzin", app)
+        self.assertIn("age > 480", app)
+        self.assertIn("Od ponad 8 godzin nie zakończono skanu", app)
+        self.assertIn("age > 95", app)
         self.assertIn("scan-health-warning", styles)
 
     def test_source_structure_errors_are_not_reported_as_google_blocks(self):

@@ -125,9 +125,13 @@ def _card_labels(page):
     seen = set()
 
     def add(locator):
-        count = min(locator.count(), 120)
-        for index in range(count):
-            label = locator.nth(index).get_attribute("aria-label") or ""
+        # One browser round trip for all visible card attributes.
+        if hasattr(locator, "evaluate_all"):
+            values = locator.evaluate_all(
+                "(nodes) => nodes.slice(0,120).map(n => n.getAttribute('aria-label'))")
+        else:
+            values = (locator.nth(i).get_attribute("aria-label") for i in range(min(locator.count(),120)))
+        for label in values:
             if label and label not in seen:
                 seen.add(label)
                 labels.append(label)

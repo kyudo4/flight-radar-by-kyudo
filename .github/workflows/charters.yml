@@ -43,3 +43,10 @@ jobs:
           else
             python -u scanner/charter_scan.py
           fi
+      - name: Notify only owners of fresh matched charters
+        if: success() && inputs.catalog_only != true
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+        run: python scanner/radar_notices.py --charters

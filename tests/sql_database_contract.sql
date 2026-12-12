@@ -121,6 +121,16 @@ create unique index monitor_scan_items_round_trip_key
 \ir ../supabase/migrations/20260810000100_offer_city_code_search.sql
 \ir ../supabase/migrations/20261212000100_charter_boards.sql
 \ir ../supabase/migrations/20261212000200_charter_arrivals.sql
+alter table public.monitors add column telegram_rules jsonb default '{}';
+alter table public.monitor_scan_items add column queue_generation bigint not null default 0;
+alter table public.profiles add column role text default 'user';
+create table public.telegram_connections(user_id uuid primary key, chat_id text);
+create table public.telegram_outbox(id uuid primary key default gen_random_uuid(), user_id uuid,
+  dedupe_key text unique default gen_random_uuid()::text,
+  monitor_id uuid, match_id uuid, chat_id text, generation bigint, price_pln integer, attempts integer default 0,
+  available_at timestamptz default now(), status text default 'pending', updated_at timestamptz default now(),
+  created_at timestamptz default now(), last_error text);
+\ir ../supabase/migrations/20261212000300_radar_reliability.sql
 
 insert into public.profiles(id) values ('00000000-0000-0000-0000-000000000001');
 insert into public.monitors(id, user_id, filters) values (
@@ -190,6 +200,47 @@ do $$ begin
     raise exception 'atomic scan queue is not idempotent';
   end if;
 end $$;
+
+-- An old unrated result is disposable.
+begin;
+create or replace function auth.uid() returns uuid language sql stable as $$
+  select '00000000-0000-0000-0000-000000000001'::uuid
+$$;
+do $$
+declare u uuid := auth.uid(); m uuid := '10000000-0000-0000-0000-000000000001';
+  f uuid := gen_random_uuid(); x uuid := gen_random_uuid(); r jsonb; q uuid;
+begin
+ select id into strict q from public.monitor_scan_items where monitor_id=m;
+ if public.finish_radar_task(jsonb_build_array(jsonb_build_object('id',q,'generation',1,'report','{}'::jsonb)),false,now())<>0
+ then raise exception 'old task overwrote edited monitor'; end if;
+ perform public.finish_radar_task(jsonb_build_array(jsonb_build_object('id',q,'generation',0,'report','{"budget":4}'::jsonb)),false,now());
+ if (public.get_monitor_scan_progress(m)->>'budget')::int is distinct from 4
+ then raise exception 'missing report'; end if;
+ update public.monitor_scan_items set queue_generation=1 where id=q;
+ if exists(select from public.monitor_scan_items where id=q and last_report is not null)
+ then raise exception 'old diagnostics after monitor edit'; end if;
+ update public.monitor_scan_items set queue_generation=0 where id=q;
+ insert into public.telegram_connections values (u,'test');
+ insert into public.flight_offers(id,route,origin,destination,travel_date,cabin,price_pln)
+ values (f,'WAW → AGA','WAW','AGA',current_date+10,'ECONOMY',1200);
+ insert into public.user_matches(id,user_id,monitor_id,offer_id) values(x,u,m,f);
+ insert into public.telegram_outbox(user_id,monitor_id,match_id,chat_id,generation,price_pln)
+ values(u,m,x,'test',0,1200),(u,m,x,'test',1,1200),(u,m,x,'test',0,900);
+ if (select count(*) from public.claim_telegram_outbox())<>1 then raise exception 'invalid delivery gate'; end if;
+ if (select count(*) from public.telegram_outbox where dedupe_key like 'obsolete:%')<>2
+ then raise exception 'obsolete notices still block fresh alerts'; end if;
+ update public.flight_offers set last_seen_at=now()-interval '25 hours' where id=f;
+ if exists(select from public.get_my_offer_matches()) or not exists(select from public.get_my_offer_matches(p_freshness=>'stale'))
+ then raise exception 'stale price classification failed'; end if;
+ r=jsonb_build_object('kind','direct','price',200,'leg',jsonb_build_object('depart_at',now()+interval '1 day'));
+ insert into public.monitor_charters values(m,0,now(),false,jsonb_build_array(r));
+ if public.claim_radar_notice(u,'admin',null,null,null) is not null or
+    public.claim_radar_notice(u,'charter',m,1,r) is not null then raise exception 'notice leakage'; end if;
+ if public.claim_radar_notice(u,'charter',m,0,r) is null then raise exception 'missing notice'; end if;
+ if public.claim_radar_notice(u,'charter',m,0,r) is not null then raise exception 'duplicate notice'; end if;
+ if has_table_privilege('authenticated','public.radar_receipts','select') then raise exception 'public receipts'; end if;
+end $$;
+rollback;
 
 -- An old unrated result is disposable.
 insert into public.flight_offers(id, route, origin, destination, travel_date, cabin, airline, price_pln, duration_minutes, last_seen_at)

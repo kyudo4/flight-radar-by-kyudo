@@ -659,6 +659,70 @@ def interleave_scan_tasks(standard_tasks, first_tasks):
     return [task for _, _, task in sorted(ranked, key=lambda row: row[:2])]
 
 
+def fair_runtime(tasks, clock=time.monotonic):
+    """Spend wall time fairly, not just query slots. Preserve each monitor's
+    internal ordering; charge a shared request once, split among its owners."""
+    queues = defaultdict(list)
+    for pos, task in enumerate(tasks):
+        for owner, monitor in zip(task["user_ids"], task["monitor_ids"]):
+            queues[owner, monitor].append(pos)
+    spent, per_monitor = defaultdict(float), defaultdict(float)
+    done = set()
+    for queue in queues.values():
+        queue.reverse()
+    while queues:
+        for pair, queue in list(queues.items()):
+            while queue and queue[-1] in done:
+                queue.pop()
+            if not queue:
+                del queues[pair]
+        if not queues:
+            break
+        pair = min(queues, key=lambda p: (spent[p[0]], per_monitor[p], queues[p][-1]))
+        pos = queues[pair].pop()
+        done.add(pos)
+        task = tasks[pos]
+        start = clock()
+        yield task
+        owners = set(task["user_ids"])
+        share = max(0.01, clock() - start) / len(owners)
+        for owner in owners:
+            spent[owner] += share
+            monitors = {m for u,m in zip(task["user_ids"], task["monitor_ids"]) if u == owner}
+            for m in monitors:
+                per_monitor[owner,m] += share / len(monitors)
+
+
+def rejection(flight, f):
+    if not budget_ok(flight, f):
+        return "budget"
+    if trip_type(f) == "round_trip" and not flight.get("round_trip_verified"):
+        return "unconfirmed"
+    if not quality(flight, {**f, "max_stops":None, "direct_only":False, "excluded_airlines":[]}):
+        return "duration"
+    if not quality(flight, {**f, "excluded_airlines":[]}):
+        return "stops"
+    if not quality(flight, f):
+        return "airline"
+    return "matched"
+
+
+def record_task(task, reports, failed, at):
+    # One atomic write per shared task, with separate diagnostics for each
+    # monitor. Never overwrite another generation after an edit.
+    rows = [{"id":item, "generation":task["generations"][mid], "report":dict(reports[mid])}
+            for item,mid in zip(task["item_ids"],task["monitor_ids"])]
+    api("POST","rpc/finish_radar_task",body={"p_items":rows,"p_failed":failed,"p_at":at.isoformat()+"Z"})
+
+
+def continuation_budget(tasks, executed, completed, timed_out, degraded, limits):
+    if not timed_out or degraded or completed < 5 or completed * 10 < executed * 9:
+        return None
+    first = sum(t["cabin"] == "first" for t in tasks[:executed])
+    return {"standard":max(0, limits["standard"] - (executed-first)),
+            "first":max(0, limits["first"]-first)}
+
+
 def task_key(task):
     return "%s|%s|%s|%s|%s" % (task["origin"], task["dest"], task["date"], task.get("return_date") or "", task["cabin"])
 
@@ -1316,6 +1380,12 @@ def send_due_alert(match, offer, monitor, connection):
     stars = match["stars"]
     if not connection:
         return False
+    if offer.get("verification_status", "verified") != "verified":
+        return False
+    if offer.get("last_seen_at"):
+        seen = datetime.fromisoformat(offer["last_seen_at"].replace("Z","+00:00"))
+        if seen.replace(tzinfo=seen.tzinfo or timezone.utc) <= datetime.now(timezone.utc) - timedelta(hours=STALE_AFTER_HOURS):
+            return False
     source_is_google = "google" in str(offer.get("source") or "Google Flights").lower()
     if not source_is_google:
         return False
@@ -1391,7 +1461,10 @@ def process_candidate(monitor, task, flight, previous=None, preferences=None, ma
     return_date = task.get("return_date")
     trip_type_value = task.get("trip_type") or ("round_trip" if return_date else "one_way")
     monitor_generation = int(monitor.get("queue_generation") or 0)
-    connection = api("GET", "telegram_connections", params={"user_id": "eq." + monitor["user_id"], "select": "chat_id"})
+    conn_key = ("connection", monitor["user_id"])
+    if conn_key not in verification_cache:
+        verification_cache[conn_key] = api("GET", "telegram_connections", params={"user_id": "eq." + monitor["user_id"], "select": "chat_id"})
+    connection = verification_cache[conn_key]
     # Re-apply the two-leg quality rules after the rendered picker has had a
     # chance to provide separate outbound/return details.
     if not quality(flight, filters):
@@ -1430,14 +1503,8 @@ def process_candidate(monitor, task, flight, previous=None, preferences=None, ma
             for value in (old_offer.get("price_pln"), old.get("min_price_for_user")):
                 if value is not None:
                     previous_prices.append(int(value))
-    if historical_duplicate(
-        active_previous, route, cabin, airline, task["date"],
-        flight.get("price_pln"), return_date=return_date,
-        trip_type_value=trip_type_value,
-        baseline_after=monitor.get("filters_changed_at"),
-    ):
-        # Nowy dzień tej samej trasy i linii nie jest nową okazją, jeśli kosztuje tyle samo lub więcej.
-        return 0, 0
+    # Another date's lower price must never suppress saving this exact fare.
+    # Per-match Telegram dedupe and price-drop rules are applied below.
     offer = save_offer(task, flight)
     row = next((x for x in active_previous if x["offer_id"] == offer["id"]), None)
     previously_notified_generation = int((row or {}).get("notified_generation") or 0)
@@ -1461,7 +1528,7 @@ def process_candidate(monitor, task, flight, previous=None, preferences=None, ma
     )
     match = {"user_id": monitor["user_id"], "monitor_id": monitor["id"], "offer_id": offer["id"], "stars": stars,
              "visible": True,
-             "telegram_eligible": verified_for_alert and round_trip_verified and (is_new_low or is_new_airline or new_filter_scope),
+             "telegram_eligible": verified_for_alert and round_trip_verified and (not row or is_new_low or is_new_airline or new_filter_scope),
              "new_airline": is_new_airline,
              "min_price_for_user": min(prices) if prices else None}
     # Jeżeli alert nie został jeszcze wysłany (brak połączenia Telegram albo
@@ -1494,7 +1561,7 @@ def process_candidate(monitor, task, flight, previous=None, preferences=None, ma
     return 1, sent
 
 
-def run_reserved_scan():
+def run_reserved_scan(remaining=None):
     now = datetime.utcnow()
     active_profiles = api("GET", "profiles", params={"status": "eq.active", "select": "id", "limit": "20"})
     active_ids = [row["id"] for row in active_profiles]
@@ -1534,6 +1601,8 @@ def run_reserved_scan():
     for item in all_due_items:
         item["user_id"] = active_by_id[item["monitor_id"]]["user_id"]
     limits = adaptive_query_limits()
+    if remaining is not None:
+        limits = {k:min(v,remaining[k]) for k,v in limits.items()}
     due_items = select_scan_items(all_due_items, max_standard=limits["standard"], max_first=limits["first"])
     # Keep the unbounded unique queue as the completion reference. Comparing
     # against a list created after select_scan_items() made a partial scan look
@@ -1588,7 +1657,8 @@ def run_reserved_scan():
             except Exception as exc:
                 task_errors.append("Uzgadnianie ofert/%s: %s" % (monitor["id"], str(exc)[:160]))
                 log("Nie udało się uzgodnić istniejących ofert: %s" % task_errors[-1])
-        for task in tasks:
+        attempted = []
+        for task in fair_runtime(tasks):
             if time.monotonic() - scan_started_monotonic >= MAX_SCAN_RUNTIME_SECONDS:
                 task_errors.append(
                     "Skan zatrzymany po osiągnięciu limitu czasu; pozostałe pozycje wrócą w następnym przebiegu"
@@ -1597,6 +1667,9 @@ def run_reserved_scan():
                 log(task_errors[-1])
                 break
             executed_count += 1
+            attempted.append(task)
+            task["generations"] = {mid:active_by_id[mid].get("queue_generation",0) for mid in task["monitor_ids"]}
+            reports = defaultdict(lambda: defaultdict(int))
             task_failed = False
             try:
                 _level, flights = fetch_task(task)
@@ -1626,6 +1699,7 @@ def run_reserved_scan():
             else:
                 successful_google_tasks += 1
                 related = [m for m in active if m["id"] in task["monitor_ids"]]
+                observations = {m["id"]:market_observations(task, flights, m.get("filters") or {}) for m in related}
                 preferred_codes = set()
                 for monitor in related:
                     for airline in (monitor.get("filters") or {}).get("preferred_airlines", []):
@@ -1645,9 +1719,12 @@ def run_reserved_scan():
                             added, sent = process_candidate(
                                 monitor, task, flight, history_cache[monitor["id"]],
                                 preference_cache[user_id],
-                                market_prices=market_observations(task, flights, monitor.get("filters") or {}),
+                                market_prices=observations[monitor["id"]],
                                 verification_cache=verification_cache,
                             )
+                            # The rendered fallback can correct an initially rejected duration.
+                            reason = "matched" if added else rejection(flight, monitor["filters"])
+                            reports[monitor["id"]][reason] += 1
                             offers_count += added; sent_count += sent
                         except Exception as exc:
                             task_errors.append("%s-%s-%s/%s: %s" % (task["origin"], task["dest"], task["date"], monitor["id"], str(exc)[:120]))
@@ -1663,9 +1740,8 @@ def run_reserved_scan():
                 # a burst of unthrottled requests.
                 if not blocked:
                     time.sleep(REQUEST_DELAY_SECONDS)
+            record_task(task, reports, task_failed, datetime.utcnow())
             if task_failed:
-                retry_at = now + timedelta(hours=1)
-                api("PATCH", "monitor_scan_items", body={"next_scan_at": retry_at.isoformat() + "Z"}, params={"id": "in.(%s)" % ",".join(task["item_ids"])})
                 if source_circuit_open(source_errors_in_row, source_error_routes):
                     warning = "Google: seria błędów źródła; nie przerywam kolejki, nieudane pozycje wrócą w cogodzinnym retry"
                     if warning not in task_errors:
@@ -1675,7 +1751,6 @@ def run_reserved_scan():
                     # failed item is already scheduled for the hourly retry;
                     # hard Google blocks still use the separate break above.
             else:
-                api("PATCH", "monitor_scan_items", body={"last_scanned_at": now.isoformat() + "Z", "next_scan_at": (now + timedelta(hours=SCAN_INTERVAL_HOURS)).isoformat() + "Z"}, params={"id": "in.(%s)" % ",".join(task["item_ids"])})
                 completed_tasks += 1
             if executed_count % PROGRESS_UPDATE_EVERY == 0:
                 update_scan_progress(run["id"], executed_count, offers_count)
@@ -1725,7 +1800,7 @@ def run_reserved_scan():
         for monitor in active:
             refresh_monitor_status(monitor["id"])
         source_unavailable = executed_count > 0 and failed_google_tasks > 0 and successful_google_tasks == 0
-        final_status = "blocked" if blocked else ("error" if source_unavailable else ("partial" if task_errors or source_degraded or source_capacity_reached or runtime_limit_reached else "ok"))
+        final_status = "blocked" if blocked else ("error" if source_unavailable else ("partial" if task_errors or source_degraded or source_capacity_reached or runtime_limit_reached or completed_tasks < len(all_tasks) else "ok"))
         # Do this only after every queued Google task in this run succeeded.
         # A failed/partial source response must preserve the previous offer
         # state; otherwise one Google outage hides all prices from the default
@@ -1777,6 +1852,8 @@ def run_reserved_scan():
             # here prevents GitHub from sending a false "scan failed" email
             # when the scanner safely reaches its runtime/query budget.
             log("Skan częściowy: pozostałe pozycje pozostają w kolejce i wrócą w kolejnym przebiegu")
+        return continuation_budget(attempted, executed_count, completed_tasks, runtime_limit_reached,
+                                   source_degraded or source_capacity_reached or bool(sync_errors), limits)
     except ScanBlockedRun:
         raise
     except ScanSourceRun:
@@ -1835,7 +1912,7 @@ def missing_scan_lease_rpc(exc):
     ))
 
 
-def main():
+def main(remaining=None):
     global RESERVED_RUN_ID
     if not SUPABASE_URL or not SERVICE_KEY or not TG_TOKEN:
         raise SystemExit("Brak SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY albo TG_BOT_TOKEN")
@@ -1845,6 +1922,14 @@ def main():
         log("Odbiór Telegrama jest obsługiwany przez telegram_feedback.py")
         return
     if not RESERVED_RUN_ID:
+        if os.getenv("SCHEDULED_SCAN") == "true":
+            recent = api("GET","scan_runs",params={"select":"status,finished_at",
+                "finished_at":"not.is.null","order":"finished_at.desc","limit":"1"})
+            if recent and recent[0]["status"] == "blocked":
+                blocked_at = datetime.fromisoformat(recent[0]["finished_at"].replace("Z","+00:00"))
+                if datetime.now(timezone.utc)-blocked_at < timedelta(hours=6):
+                    log("Przerwa po blokadzie źródła. Nie uruchamiam zapytań.")
+                    return
         # Scheduled runs must reserve the same database slot as manual runs.
         # GitHub can start two cron jobs close together; the database is the
         # durable source of truth and lets the losing job exit successfully.
@@ -1861,7 +1946,7 @@ def main():
             return
         RESERVED_RUN_ID = str(reserved)
     try:
-        run_reserved_scan()
+        return run_reserved_scan(remaining) if remaining is not None else run_reserved_scan()
     except BaseException as exc:
         # If startup failed before the normal scan finalizer was installed,
         # close only a still-active reservation. Completed blocked/error runs
@@ -1881,4 +1966,10 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    left = main()
+    if (left and any(left.values()) and os.getenv("ALLOW_SCAN_CONTINUATION") == "true"
+            and not (FORCE_SCAN or TARGET_MONITOR_NAME or OVERRIDE_SCAN_LEASE or FULL_QUEUE_SCAN)):
+        # A fresh lease and queue read; no reset of the browser's page cap.
+        RESERVED_RUN_ID = ""
+        log("Wznawiam zaległą kolejkę w ramach pozostałego limitu zapytań.")
+        main(left)

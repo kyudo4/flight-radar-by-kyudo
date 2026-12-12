@@ -273,7 +273,11 @@ def run(catalog_only=False):
     combos = {m["id"]: {(leg["destination"], dest, day) for leg, dest in first_legs(m["filters"], boards, now)
                         if dest for day in onward_days(leg)} for m in active}
     onward = {}
-    for key in rotated((k for keys in combos.values() for k in keys), MAX_ONWARD, slot):
+    to_check = rotated((k for keys in combos.values() for k in keys), MAX_ONWARD, slot)
+    if to_check and radar.api("GET","scan_runs",params={"status":"eq.blocked","select":"id","limit":"1",
+            "finished_at":"gt."+(now-timedelta(hours=6)).isoformat()}):
+        to_check = []
+    for key in to_check:
         try:
             _, onward[key] = gflights.fetch_gf(*key, seat="economy")
         except (gflights.BlockedError, gflights.SourceCapacityError):

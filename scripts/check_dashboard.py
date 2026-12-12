@@ -42,7 +42,8 @@ window.supabase={createClient(){return {
   async rpc(name,p){if(name==="get_my_offer_matches"){
     window.testQueries.push(p.p_query); document.documentElement.dataset.lastQuery=p.p_query;
     if(p.p_query==="Bangkok") await new Promise(resolve=>window.releaseFirst=resolve);
-  } return {data:name==="get_monitor_scan_progress"?{}:[],error:null};}
+  } return {data:name==="get_monitor_scan_progress"?{total_count:9,recent_count:4,scanned_count:5,
+    failed:1,due_count:3,budget:7}:[],error:null};}
 }}};
 """
 
@@ -79,6 +80,11 @@ def run():
             expect(page.locator("html")).to_have_attribute("data-last-query","GDN")
             page.get_by_role("button",name="Moje monitory").click()
             expect(page.locator("#monitorList")).to_contain_text("Tajlandia")
+            report = page.locator("#monitorList details").first
+            report.locator("summary").click()
+            expect(report).to_contain_text("Sprawdzone w 24 h: 4 z 9")
+            expect(report).to_contain_text("cena: 7")
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             expect(search).not_to_be_visible()
             page.get_by_role("button",name="Czartery",exact=True).click()
             expect(page.locator("#charterList")).to_contain_text("cena całości nieznana")

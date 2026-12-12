@@ -282,18 +282,32 @@
     document.querySelectorAll("[data-action='delete']").forEach(btn => btn.onclick = () => deleteMonitor(btn.dataset.id));
   }
 
+  function scanBreakdown(progress) {
+    if (!progress?.total_count || progress.recent_count == null) return "";
+    const reasons = [["budget","cena"],["duration","czas lotu"],["stops","przesiadki"],["airline","linie"],
+      ["unconfirmed","niepotwierdzony powrót"]].filter(([key])=>progress[key]>0)
+      .map(([key,title])=>title+": "+Number(progress[key])).join(" · ");
+    const summary = ["Sprawdzone w 24 h: "+Number(progress.recent_count)+" z "+Number(progress.total_count),
+      "Nigdy niesprawdzone: "+Math.max(0,Number(progress.total_count)-Number(progress.scanned_count)),
+      "Błędy odczytu lub zapisu: "+Number(progress.failed||0), "Bez lotów: "+Number(progress.no_flights||0)];
+    return `<details class="scan-error-details"><summary>Pokrycie i powody odrzucenia</summary>
+      <p>${summary.join(" · ")}</p><p>Ostatnie wyniki dla każdej kombinacji: pasujące oferty: ${Number(progress.matched||0)}.
+      ${reasons ? "Odrzucone oferty: "+reasons+"." : ""} Liczymy pierwszy powód odrzucenia. Dane zbieramy od wdrożenia raportów.</p></details>`;
+  }
+
   function renderMonitor(m) {
     const f = m.filters || {};
     const cabins = monitorCabins(f);
     const cabinLabel = cabins.map(cabin => CABINS[cabin] || cabin).join(", ");
     const route = `${(f.origins || []).map(airportLabel).join(", ")} → ${(f.destinations || []).map(airportLabel).join(", ")}`;
-    const nextScan = m.status === "active" ? `Następny skan: ${dateTimeFmt(m.next_scan_at)}` : "Skan wstrzymany";
+    const nextScan = m.status === "active" ? (Date.parse(m.next_scan_at) <= Date.now() ? "Czeka na skan" :
+      `Najbliższy termin sprawdzenia: ${dateTimeFmt(m.next_scan_at)}`) : "Skan wstrzymany";
     const progress = monitorProgress[m.id];
     const queueLabel = progress && Number(progress.total_count) ? `Kolejka: ${Number(progress.due_count || 0).toLocaleString("pl-PL")}/${Number(progress.total_count).toLocaleString("pl-PL")} oczekuje` : "Kolejka: przygotowywanie";
     const airlineRules = [(f.preferred_airlines || []).length ? `Preferowane: ${(f.preferred_airlines || []).join(", ")}` : "", (f.excluded_airlines || []).length ? `Wykluczone: ${(f.excluded_airlines || []).join(", ")}` : ""].filter(Boolean).join(" · ");
     const durationLabel = f.max_duration_h ? `maks. ${esc(f.max_duration_h)}h` : "bez limitu czasu";
     const dateLabel = f.trip_type === "round_trip" ? `${dateFmt(f.from)}–${dateFmt(f.to)} · powrót ${dateFmt(f.return_from)}–${dateFmt(f.return_to)}` : `${dateFmt(f.from)}–${dateFmt(f.to)}`;
-    return `<article class="monitor-card"><div class="monitor-card-head"><div><h3>${esc(m.name)}</h3><div class="monitor-route">${esc(route)}</div></div><span class="monitor-status ${m.status === "active" ? "status-active" : "status-suspended"}">${m.status === "active" ? "Aktywny" : "Wstrzymany"}</span></div><div class="monitor-info"><div class="monitor-info-row"><span>Klasa</span><strong>${esc(cabinLabel || "—")}</strong></div><div class="monitor-info-row"><span>Daty</span><strong>${esc(dateLabel)}</strong></div><div class="monitor-info-row"><span>Budżet</span><strong>Do ${esc(f.budget_pln ?? "—")} PLN</strong></div><div class="monitor-info-row"><span>Lot</span><strong>${durationLabel} · maks. ${esc(f.max_stops ?? "—")} przesiad.</strong></div><div class="monitor-info-row"><span>Telegram</span><strong>Wszystkie oferty spełniające filtry</strong></div>${airlineRules ? `<div class="monitor-info-row monitor-info-wide"><span>Linie</span><strong>${esc(airlineRules)}</strong></div>` : ""}<div class="monitor-info-row monitor-info-wide"><span>Status skanu</span><strong>${esc(queueLabel)} · ${esc(dateTimeFmt(m.last_scanned_at))} · ${esc(nextScan)}</strong></div></div><div class="card-actions"><button data-action="edit" data-id="${m.id}">Edytuj</button><button data-action="pause" data-id="${m.id}" data-status="${m.status}">${m.status === "active" ? "Wstrzymaj" : "Wznów"}</button><button data-action="delete" data-id="${m.id}">Usuń</button></div></article>`;
+    return `<article class="monitor-card"><div class="monitor-card-head"><div><h3>${esc(m.name)}</h3><div class="monitor-route">${esc(route)}</div></div><span class="monitor-status ${m.status === "active" ? "status-active" : "status-suspended"}">${m.status === "active" ? "Aktywny" : "Wstrzymany"}</span></div><div class="monitor-info"><div class="monitor-info-row"><span>Klasa</span><strong>${esc(cabinLabel || "—")}</strong></div><div class="monitor-info-row"><span>Daty</span><strong>${esc(dateLabel)}</strong></div><div class="monitor-info-row"><span>Budżet</span><strong>Do ${esc(f.budget_pln ?? "—")} PLN</strong></div><div class="monitor-info-row"><span>Lot</span><strong>${durationLabel} · maks. ${esc(f.max_stops ?? "—")} przesiad.</strong></div><div class="monitor-info-row"><span>Telegram</span><strong>Wszystkie oferty spełniające filtry</strong></div>${airlineRules ? `<div class="monitor-info-row monitor-info-wide"><span>Linie</span><strong>${esc(airlineRules)}</strong></div>` : ""}<div class="monitor-info-row monitor-info-wide"><span>Status skanu</span><strong>${esc(queueLabel)} · ${esc(dateTimeFmt(m.last_scanned_at))} · ${esc(nextScan)}</strong></div></div>${scanBreakdown(progress)}<div class="card-actions"><button data-action="edit" data-id="${m.id}">Edytuj</button><button data-action="pause" data-id="${m.id}" data-status="${m.status}">${m.status === "active" ? "Wstrzymaj" : "Wznów"}</button><button data-action="delete" data-id="${m.id}">Usuń</button></div></article>`;
   }
 
   function updateRoundTripFields() {
@@ -498,7 +512,7 @@
         renderOffers();
         const last = offers[0]?.updated_at;
         const telegramStatus = telegramConnectionReady ? "✅ Telegram połączony" : "⚠️ Telegram niepołączony — otwórz bota i wyślij /start";
-        $("statusStrip").innerHTML = `<span>🔎 <strong>Ostatnia oferta:</strong> ${last ? new Date(last).toLocaleString("pl-PL") : "brak aktualnych ofert"}</span><span>⏱ Skan Google: 4 razy na dobę</span><span>${telegramStatus}</span>`;
+        $("statusStrip").innerHTML = `<span>🔎 <strong>Ostatnia oferta:</strong> ${last ? new Date(last).toLocaleString("pl-PL") : "brak aktualnych ofert"}</span><span>⏱ Plan: 4 skany na dobę + wznowienia</span><span>${telegramStatus}</span>`;
         return;
       }
       const { data: matches, error: matchError } = await client.from("user_matches")
@@ -547,7 +561,7 @@
       renderOffers();
       const last = offers[0]?.updated_at;
       const telegramStatus = telegramConnectionReady ? "✅ Telegram połączony" : "⚠️ Telegram niepołączony — otwórz bota i wyślij /start";
-      $("statusStrip").innerHTML = `<span>🔎 <strong>Ostatnia oferta:</strong> ${last ? new Date(last).toLocaleString("pl-PL") : "brak aktualnych ofert"}</span><span>⏱ Skan Google: 4 razy na dobę</span><span>${telegramStatus}</span>`;
+      $("statusStrip").innerHTML = `<span>🔎 <strong>Ostatnia oferta:</strong> ${last ? new Date(last).toLocaleString("pl-PL") : "brak aktualnych ofert"}</span><span>⏱ Plan: 4 skany na dobę + wznowienia</span><span>${telegramStatus}</span>`;
     } finally {
       offersLoading = false;
       button.disabled = false;
@@ -593,12 +607,13 @@
     $("offerList").innerHTML = filtered.length ? filtered.map(renderOffer).join("") : `<div class="empty">${!monitors.length ? "Nie masz jeszcze monitora. W zakładce Moje monitory wybierz + Nowy." : "Nie ma ofert dla tych filtrów widoku. W Moich monitorach sprawdzisz, ile tras skaner już sprawdził."}</div>`;
     document.querySelectorAll("[data-feedback]").forEach(btn => btn.onclick = () => sendFeedback(btn.dataset.feedback, btn.dataset.match));
   }
-  // An old timestamp alone is not proof that a fare disappeared: the shared
-  // queue may still be working through a partial run. The scanner marks an
-  // offer stale only after a complete healthy source pass, so the UI must use
-  // that authoritative status instead of hiding offers after 24 hours.
-  function isOfferStale(offer) { return offer.verification_status === "stale"; }
-  function isOfferVerified(offer) { return offer.verification_status === "verified"; }
+  // Match the database's per-offer window on the compatibility path as well.
+  function isOfferVerified(offer) {
+    return offer.verification_status === "verified" && Date.parse(offer.last_seen_at) > Date.now()-86400000;
+  }
+  function isOfferStale(offer) {
+    return offer.verification_status === "stale" || (offer.verification_status === "verified" && !isOfferVerified(offer));
+  }
   function renderPriceHistory(offer) {
     const rows = (priceHistory[offer.id] || []).filter(row => Number(row.price_pln) > 0).slice(0, 12).reverse();
     if (!rows.length) return "";
@@ -623,7 +638,7 @@
     const journeyRows = isVerifiedRoundTrip
       ? `<div class="offer-info-row"><span>Wylot</span><strong>${esc(leg(raw.outbound_duration_h))} · ${esc(stops(raw.outbound_stops))}</strong></div><div class="offer-info-row"><span>Powrót</span><strong>${esc(leg(raw.return_duration_h))} · ${esc(stops(raw.return_stops))}</strong></div>`
       : `<div class="offer-info-row"><span>Podróż</span><strong>${esc(leg(o.duration_minutes ? Number(o.duration_minutes) / 60 : null))} · ${esc(stops(o.stops))}</strong></div>`;
-    return `<article class="offer-card"><div class="offer-card-head"><div class="offer-card-title"><div class="stars" aria-label="Ocena: ${m.stars || 1} na 5">${"⭐".repeat(m.stars || 1)}</div><div class="route">${esc(routeName(o.route))}</div></div><div class="price">${Number(o.price_pln || 0).toLocaleString("pl-PL")} PLN</div></div><div class="offer-info"><div class="offer-info-row"><span>Linia</span><strong>${esc(o.airline_name || "—")}</strong></div><div class="offer-info-row"><span>Klasa</span><strong>${esc(CABINS[o.cabin] || o.cabin || "—")}</strong></div><div class="offer-info-row offer-info-wide"><span>Termin</span><strong>${esc(dates)}</strong></div>${journeyRows}<div class="offer-info-row"><span>Samolot</span><strong>${o.aircraft ? `🛫 ${esc(o.aircraft)}` : "—"}</strong></div><div class="offer-info-row"><span>Źródło</span><strong>${esc(o.source || "—")}</strong></div></div>${tags ? `<div class="tags">${tags}</div>` : ""}${renderPriceHistory(o)}<div class="card-actions"><button data-feedback="buy" data-match="${m.id}">👍 Kupiłbym</button><button data-feedback="expensive" data-match="${m.id}">💸 Za drogo</button><button data-feedback="skip" data-match="${m.id}">🙅 Nie</button></div><a href="${safeHref(o.link)}" target="_blank" rel="noopener noreferrer">${String(o.source || "").includes("Google") && !raw.purchase_link_verified ? "Sprawdź cenę w Google Flights" : "Otwórz ofertę"} →</a></article>`;
+    return `<article class="offer-card"><div class="offer-card-head"><div class="offer-card-title"><div class="stars" aria-label="Ocena: ${m.stars || 1} na 5">${"⭐".repeat(m.stars || 1)}</div><div class="route">${esc(routeName(o.route))}</div></div><div class="price">${Number(o.price_pln || 0).toLocaleString("pl-PL")} PLN</div></div><div class="offer-info"><div class="offer-info-row"><span>Linia</span><strong>${esc(o.airline_name || "—")}</strong></div><div class="offer-info-row"><span>Klasa</span><strong>${esc(CABINS[o.cabin] || o.cabin || "—")}</strong></div><div class="offer-info-row offer-info-wide"><span>Termin</span><strong>${esc(dates)}</strong></div>${journeyRows}<div class="offer-info-row"><span>Samolot</span><strong>${o.aircraft ? `🛫 ${esc(o.aircraft)}` : "—"}</strong></div><div class="offer-info-row"><span>Źródło</span><strong>${esc(String(o.source || "—").replace(" (cena na żywo)", ""))} · odczyt: ${esc(dateTimeFmt(o.last_seen_at))}</strong></div></div>${tags ? `<div class="tags">${tags}</div>` : ""}${renderPriceHistory(o)}<div class="card-actions"><button data-feedback="buy" data-match="${m.id}">👍 Kupiłbym</button><button data-feedback="expensive" data-match="${m.id}">💸 Za drogo</button><button data-feedback="skip" data-match="${m.id}">🙅 Nie</button></div><a href="${safeHref(o.link)}" target="_blank" rel="noopener noreferrer">${String(o.source || "").includes("Google") && !raw.purchase_link_verified ? "Sprawdź cenę w Google Flights" : "Otwórz ofertę"} →</a></article>`;
   }
   async function sendFeedback(verdict, matchId) { const { error } = await client.from("feedback").upsert({ user_id: user.id, match_id: matchId, verdict }, { onConflict: "user_id,match_id" }); if (error) { alert(error.message); return; } const updated = await client.from("user_matches").update({ feedback: verdict }).eq("id", matchId).eq("user_id", user.id); if (updated.error) { alert(updated.error.message); return; } const label = { buy: "Kupiłbym", expensive: "Za drogo", skip: "Pominięto" }[verdict] || verdict; alert(`Zapisano: ${label}`); }
   async function signInWithTelegram() {
@@ -694,10 +709,15 @@
     if (error) { $("scanStatus").textContent = "Brak danych o skanach."; return null; }
     const rows = data || [], latest = rows[0];
     const coverage = row => row.coverage_percent == null ? "" : ` · pokrycie: ${Number(row.coverage_percent).toLocaleString("pl-PL", { maximumFractionDigits: 2 })}%`;
-    const queue = row => row.due_count == null ? "" : ` · zaplanowano: ${row.selected_count || 0}/${row.due_count || 0} · pozycje kolejki: ${row.due_item_count == null ? "—" : `${row.due_item_count}/${row.total_queue_count || 0}`}`;
+    const queue = row => row.due_count == null ? "" : ` · pozostało: ${Number(row.deferred_count||0)} · zaplanowano: ${row.selected_count || 0}/${row.due_count || 0} · pozycje kolejki: ${row.due_item_count == null ? "—" : `${row.due_item_count}/${row.total_queue_count || 0}`}`;
     const lastScanTime = latest ? new Date(latest.finished_at || latest.started_at || 0).getTime() : 0;
-    const scanOverdue = lastScanTime > 0 && Date.now() - lastScanTime > 8 * 60 * 60 * 1000;
-    const healthWarning = scanOverdue ? `<div class="scan-health-warning">⚠️ Automatyczne skany nie wykonały się od ponad 8 godzin. Sprawdź GitHub Actions lub uruchom skan ręcznie.</div>` : "";
+    const age = (Date.now()-lastScanTime)/60000;
+    const warning = latest?.status === "blocked" ? "Źródło czasowo wstrzymało odczyt. Kolejka jest zachowana." :
+      latest?.status === "error" ? "Skan zakończył się błędem. Szczegóły poniżej." :
+      ["running","queued"].includes(latest?.status) ? (age > 35 ? "Skan nie zakończył się w ciągu 35 minut." : "") :
+      age > 480 ? "Od ponad 8 godzin nie zakończono skanu." :
+      latest?.deferred_count > 0 && age > 95 ? "Od ponad 95 minut nie wznowiono zaległej kolejki." : "";
+    const healthWarning = warning ? `<div class="scan-health-warning">⚠️ ${warning}</div>` : "";
     $("scanStatus").innerHTML = latest ? `<strong>Ostatni skan: ${esc(scanStatusLabel(latest.status))}</strong> · ${esc(dateTimeFmt(latest.started_at))} · zapytań: ${latest.query_count || 0} · ofert: ${latest.offer_count || 0}${queue(latest)}${coverage(latest)}${scanErrorDetails(latest.error)}${healthWarning}` : "Brak uruchomionych skanów.";
     $("scanHistory").innerHTML = rows.length ? `<h3>Historia skanów</h3>${rows.map(row => `<div class="scan-row"><span class="status-${scanStatusClass(row.status)}">${esc(scanStatusLabel(row.status))}</span><span>${esc(dateTimeFmt(row.started_at))}</span><span>${row.query_count || 0} zapytań · ${row.offer_count || 0} ofert${queue(row)}${coverage(row)}</span>${scanErrorDetails(row.error)}</div>`).join("")}` : "";
     return latest;

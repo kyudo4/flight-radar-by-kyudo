@@ -1,6 +1,14 @@
 name: Flight Radar by Kyudo scan
 
 on:
+  workflow_call:
+    secrets:
+      SUPABASE_URL:
+        required: true
+      SUPABASE_SERVICE_ROLE_KEY:
+        required: true
+      TG_BOT_TOKEN:
+        required: true
   schedule:
     - cron: "17 */6 * * *"
     # Retry failed or deferred queue items hourly. Normal items still carry
@@ -47,7 +55,7 @@ jobs:
     runs-on: ubuntu-latest
     # Keep one batch short enough that hourly recovery runs never form a
     # second-day backlog behind a single long browser fallback pass.
-    timeout-minutes: 25
+    timeout-minutes: 50
     permissions:
       contents: read
     steps:
@@ -71,6 +79,7 @@ jobs:
           GOOGLE_RENDERED_FIRST: "true"
         run: python scripts/diagnose_google_source.py
       - name: Run shared scan
+        timeout-minutes: 47
         if: ${{ inputs.diagnose_only != true && inputs.source_probe != true }}
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
@@ -80,12 +89,14 @@ jobs:
           # Main scans use the full safe budget. The hourly recovery runner
           # gets a deliberately smaller budget so a parser failure does not
           # turn every hour into another full Google sweep.
-          MAX_STANDARD_QUERIES: ${{ github.event.schedule == '47 * * * *' && '400' || '800' }}
-          MAX_FIRST_QUERIES: ${{ github.event.schedule == '47 * * * *' && '30' || '150' }}
-          MAX_STANDARD_CEILING: ${{ github.event.schedule == '47 * * * *' && '400' || '800' }}
-          MAX_FIRST_CEILING: ${{ github.event.schedule == '47 * * * *' && '30' || '150' }}
+          MAX_STANDARD_QUERIES: ${{ (github.event.schedule == '47 * * * *' || github.event.schedule == '*/15 * * * *') && '400' || '800' }}
+          MAX_FIRST_QUERIES: ${{ (github.event.schedule == '47 * * * *' || github.event.schedule == '*/15 * * * *') && '30' || '150' }}
+          MAX_STANDARD_CEILING: ${{ (github.event.schedule == '47 * * * *' || github.event.schedule == '*/15 * * * *') && '400' || '800' }}
+          MAX_FIRST_CEILING: ${{ (github.event.schedule == '47 * * * *' || github.event.schedule == '*/15 * * * *') && '30' || '150' }}
           GOOGLE_REQUEST_DELAY_SECONDS: "1.5"
           MAX_SCAN_RUNTIME_SECONDS: "1200"
+          ALLOW_SCAN_CONTINUATION: ${{ github.event.schedule == '17 */6 * * *' || github.event.schedule == '47 * * * *' }}
+          SCHEDULED_SCAN: ${{ github.event_name == 'schedule' }}
           SCAN_PROGRESS_EVERY: "5"
           # Rendered fallback pages are expensive, but 80 loads were consumed
           # by only a small group of round-trip queries. Keep a bounded 400
@@ -101,3 +112,10 @@ jobs:
           TARGET_MONITOR_NAME: ${{ inputs.target_monitor_name || '' }}
           RESERVED_RUN_ID: ${{ inputs.reserved_run_id || '' }}
         run: python scanner/friends_scanner.py
+      - name: Notify administrator after a failed scan
+        if: failure() && inputs.diagnose_only != true && inputs.source_probe != true
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+        run: python scanner/radar_notices.py
