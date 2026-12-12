@@ -73,4 +73,10 @@ button:disabled{opacity:.55;cursor:not-allowed}
   .coverage{padding:10px}
   .monitor-card .card-actions .open-results{flex-basis:100%}
   .monitor-card .card-actions{gap:6px}
+  .telegram-bot-link::after{content:none}
+  .top-actions .icon-button,.top-actions .telegram-bot-link{min-width:40px;min-height:40px;justify-content:center}
+  .brand{gap:7px}
+  .top-actions .telegram-bot-copy{display:none}
+  .monitor-info{row-gap:7px}
+  .monitor-info-row{line-height:1.35}
 }

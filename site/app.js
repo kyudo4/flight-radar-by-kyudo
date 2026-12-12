@@ -235,7 +235,7 @@
       else { profile.status = "active"; delete profile.invite_error; }
     }
     if (profile.status !== "active") { show("appTabs", false); show("adminTab", false); show("adminView", false); showAppTab("radar"); renderBlocked(); return; }
-    show("appTabs");
+    show("appTabs",profile.role==="admin");
     show("adminTab", profile.role === "admin");
     $("radarTab").onclick = () => showAppTab("radar");
     $("adminTab").onclick = () => showAppTab("admin");
@@ -285,7 +285,7 @@
       if (id === section) tab.setAttribute("aria-current", "page"); else tab.removeAttribute("aria-current");
       show(id + "Section", id === section);
     }
-    show("statusStrip", section !== "charters");
+    show("statusStrip", section === "alerts");
     if (load && section === "charters") window.FlightCharters.open(client, monitors, airportLabel);
   }
 
@@ -353,8 +353,8 @@
     const cabins = monitorCabins(f);
     const cabinLabel = cabins.map(cabin => CABINS[cabin] || cabin).join(", ");
     const route = `${(f.origins || []).map(airportLabel).join(", ")} → ${(f.destinations || []).map(airportLabel).join(", ")}`;
-    const nextScan = m.status === "active" ? (Date.parse(m.next_scan_at) <= Date.now() ? "Czeka na skan" :
-      `Najbliższy termin sprawdzenia: ${dateTimeFmt(m.next_scan_at)}`) : "Skan wstrzymany";
+    const nextScan = m.status === "active" ? (!m.next_scan_at || Date.parse(m.next_scan_at) <= Date.now() ? "Czeka na skan" :
+      `W kolejce od: ${dateTimeFmt(m.next_scan_at)}`) : "Skan wstrzymany";
     const progress = monitorProgress[m.id];
     const queueLabel = progress && Number(progress.total_count) ? `Kolejka: ${Number(progress.due_count || 0).toLocaleString("pl-PL")}/${Number(progress.total_count).toLocaleString("pl-PL")} oczekuje` : "Kolejka: przygotowywanie";
     const airlineRules = [(f.preferred_airlines || []).length ? `Preferowane: ${(f.preferred_airlines || []).join(", ")}` : "", (f.excluded_airlines || []).length ? `Wykluczone: ${(f.excluded_airlines || []).join(", ")}` : ""].filter(Boolean).join(" · ");
@@ -365,11 +365,11 @@
     const info = overview[m.id];
     const percent = progress?.total_count && progress.recent_count!=null ? Math.floor(100*progress.recent_count/progress.total_count) : null;
     const meter = m.status==="active" ? `<div class="coverage">
-      <div><strong>${info ? "Aktualne oferty: "+Number(info.offers) : "Brak danych o ofertach"}</strong>
+      <div><strong>${info ? "Aktualne oferty: "+Number(info.offers) : "Pobieranie statystyk niedostępne"}</strong>
       ${info?.cheapest ? "<strong>od "+money(info.cheapest)+"</strong>" : ""}</div>
       ${percent!=null ? `<div><span>Pokrycie w 24 h</span><b>${percent}%</b></div><progress aria-label="Pokrycie w 24 godziny" max="100" value="${percent}"></progress>`:""}
       ${nearMiss(info)}</div>` : "";
-    return `<article class="monitor-card"><div class="monitor-card-head"><div><h3>${esc(m.name)}</h3><div class="monitor-route">${esc(route)}</div></div><span class="monitor-status ${m.status === "active" ? "status-active" : "status-suspended"}">${m.status === "active" ? "Aktywny" : "Wstrzymany"}</span></div><div class="monitor-info"><div class="monitor-info-row"><span>Klasa</span><strong>${esc(cabinLabel || "—")}</strong></div><div class="monitor-info-row"><span>Daty</span><strong>${esc(dateLabel)}</strong></div><div class="monitor-info-row"><span>Budżet</span><strong>Do ${esc(f.budget_pln ?? "—")} PLN</strong></div><div class="monitor-info-row"><span>Lot</span><strong>${durationLabel} · maks. ${esc(f.max_stops ?? "—")} przesiad.</strong></div><div class="monitor-info-row"><span>Telegram</span><strong>Wszystkie oferty spełniające filtry</strong></div>${airlineRules ? `<div class="monitor-info-row monitor-info-wide"><span>Linie</span><strong>${esc(airlineRules)}</strong></div>` : ""}<div class="monitor-info-row monitor-info-wide"><span>Status skanu</span><strong>${esc(queueLabel)} · ${esc(dateTimeFmt(m.last_scanned_at))} · ${esc(nextScan)}</strong></div></div>${meter}${scanBreakdown(progress)}<div class="card-actions">${m.status==="active"?`<button class="open-results" data-open-monitor="${m.id}">Zobacz oferty</button>`:""}${clone}<button data-action="edit" data-id="${m.id}">Edytuj</button><button data-action="pause" data-id="${m.id}" data-status="${m.status}">${m.status === "active" ? "Wstrzymaj" : "Wznów"}</button><button data-action="delete" data-id="${m.id}">Usuń</button></div></article>`;
+    return `<article class="monitor-card"><div class="monitor-card-head"><div><h3>${esc(m.name)}</h3><div class="monitor-route">${esc(route)}</div></div><span class="monitor-status ${m.status === "active" ? "status-active" : "status-suspended"}">${m.status === "active" ? "Aktywny" : "Wstrzymany"}</span></div><div class="monitor-info"><div class="monitor-info-row"><span>Klasa</span><strong>${esc(cabinLabel || "—")}</strong></div><div class="monitor-info-row"><span>Daty</span><strong>${esc(dateLabel)}</strong></div><div class="monitor-info-row"><span>Budżet</span><strong>Do ${esc(f.budget_pln ?? "—")} PLN</strong></div><div class="monitor-info-row"><span>Lot</span><strong>${durationLabel} · maks. ${esc(f.max_stops ?? "—")} przesiad.</strong></div><div class="monitor-info-row"><span>Telegram</span><strong>Wszystkie oferty spełniające filtry</strong></div>${airlineRules ? `<div class="monitor-info-row monitor-info-wide"><span>Linie</span><strong>${esc(airlineRules)}</strong></div>` : ""}<div class="monitor-info-row monitor-info-wide"><span>Status skanu</span><strong>${esc(nextScan)}${m.last_scanned_at?" · Ostatnio: "+esc(dateTimeFmt(m.last_scanned_at)):""}</strong></div></div>${meter}${scanBreakdown(progress).replace("<p>", "<p>"+esc(queueLabel)+" · ")}<div class="card-actions">${m.status==="active"?`<button class="open-results" data-open-monitor="${m.id}">Zobacz oferty</button>`:""}${clone}<button data-action="edit" data-id="${m.id}">Edytuj</button><button data-action="pause" data-id="${m.id}" data-status="${m.status}">${m.status === "active" ? "Wstrzymaj" : "Wznów"}</button><button data-action="delete" data-id="${m.id}">Usuń</button></div></article>`;
   }
 
   function updateRoundTripFields() {
