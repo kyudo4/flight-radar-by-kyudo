@@ -140,6 +140,29 @@ create function public.is_admin() returns boolean language sql stable as $$ sele
 alter table public.user_matches add column if not exists last_notified_price integer,
   add column if not exists notified_generation bigint;
 \ir ../supabase/migrations/20261212000600_radar_feedback.sql
+alter table public.flight_offers add column departure text, alter column id set default gen_random_uuid();
+create unique index flight_offer_test_identity on public.flight_offers(fingerprint);
+\ir ../supabase/migrations/20261213000100_batch_fares.sql
+begin;
+do $$
+declare
+  f jsonb := '{"fingerprint":"f1","route":"WAW → BKK","origin":"WAW","destination":"BKK",
+    "travel_date":"2027-01-05","cabin":"ECONOMY","airline":"LO","airline_name":"LOT",
+    "price_pln":1400,"raw":{},"tags":[],"last_seen_at":"2026-12-13T10:00:00Z",
+    "trip_type":"one_way","source":"Google Flights","verification_status":"verified","verification_note":""}';
+  batch jsonb := jsonb_build_array(f,f||'{"fingerprint":"f2"}'::jsonb);
+begin
+  if has_function_privilege('authenticated','public.save_radar_fares(jsonb)','execute')
+    or has_function_privilege('anon','public.save_radar_fares(jsonb)','execute')
+    then raise exception 'public fare write'; end if;
+  if (select count(*) from public.save_radar_fares(batch))<>2 then raise exception 'lost card'; end if;
+  perform public.save_radar_fares(batch);
+  perform public.save_radar_fares(jsonb_build_array(f||'{"price_pln":1200}'::jsonb));
+  if (select count(*) from public.offer_price_history)<>3 or
+     (select price_pln from public.flight_offers where fingerprint='f1')<>1200
+    then raise exception 'incorrect price history'; end if;
+end $$;
+rollback;
 
 -- Exercise real clock SQL against an offline transport. No outgoing requests.
 begin;

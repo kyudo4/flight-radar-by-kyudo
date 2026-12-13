@@ -38,6 +38,12 @@ _BROWSER = None
 _CONTEXT = None
 _PAGE = None
 _QUERY_COUNT = 0
+_LIVE_RETURNS = 0
+_EARLY_ERRORS = 0
+
+
+def scan_counters():
+    return _QUERY_COUNT, _LIVE_RETURNS, _EARLY_ERRORS
 
 
 def _number(value):
@@ -190,14 +196,16 @@ def _dismiss_consent(page):
     raise BrowserBlockedError("Google pokazał ekran zgody bez obsługiwanego przycisku")
 
 
-def _wait_for_cards(page, timeout_ms=25000):
+def _wait_for_cards(page, timeout_ms=25000, *, retry_available=False):
     """Wait for cards instead of sampling the DOM immediately after the heading.
 
     Google renders the result heading before the flight cards, especially on a
     cold GitHub runner. A single ``locator.count()`` at that point used to
     turn a slow but valid result into a source failure.
     """
+    global _EARLY_ERRORS
     deadline = time.monotonic() + timeout_ms / 1000
+    error_since = None
     no_flight_markers = (
         "no flights found", "no available flights", "no matching flights",
         "couldn't find any flights", "could not find any flights",
@@ -220,6 +228,17 @@ def _wait_for_cards(page, timeout_ms=25000):
         if any(marker in body for marker in ("unusual traffic", "not a robot", "captcha", "automated queries")):
             raise BrowserBlockedError("Google wstrzymał automatyczne odczyty")
         transient_error = "something went wrong" in body or ("no results returned" in body and "reload" in body)
+        # A persistent explicit reload prompt is different from a slow page.
+        # Give the final attempt the entire window, even on an error shell.
+        if retry_available and transient_error and "reload" in body and not labels:
+            now = time.monotonic()
+            if error_since is None:
+                error_since = now
+            elif now - error_since >= 4:
+                _EARLY_ERRORS += 1
+                raise BrowserTransientEmptyError("Google zwrócił niekompletny ekran wyników")
+        else:
+            error_since = None
         if not transient_error and any(marker in body for marker in no_flight_markers):
             raise BrowserNoFlightsError("Google nie znalazł lotów")
         page.wait_for_timeout(500)
@@ -370,7 +389,7 @@ def _load_cards(page, url, returning=False):
             # incomplete/error shells and can otherwise waste another 25 s.
             cards = []
             seen = set()
-            labels = _wait_for_cards(page)
+            labels = _wait_for_cards(page, retry_available=attempt < 2)
             for label in labels:
                 if not label or label in seen:
                     continue
@@ -466,6 +485,46 @@ def _endpoints(label):
     return tuple(s.strip().casefold() for s in match.groups()) if match else ()
 
 
+def _live_returns(page, outbound, original_url):
+    """Reuse only a stable, complete reverse list after the return heading.
+
+    An in-place navigation can leave stale outbound labels or partially
+    populated cards on screen. Any ambiguity uses the normal reload path.
+    """
+    global _LIVE_RETURNS
+    endpoints = _endpoints(outbound["_label"])
+    if not endpoints or not page.url or page.url == original_url:
+        return []
+    previous = None
+    for _ in range(5):
+        body = _visible_body_text(page)
+        if any(s in body for s in ("unusual traffic", "not a robot", "captcha", "automated queries")):
+            raise BrowserBlockedError("Google wstrzymał automatyczne odczyty")
+        if "something went wrong" in body or "no results returned" in body:
+            return []
+        if page.locator('[role="progressbar"]:visible, [aria-busy="true"]:visible').count():
+            previous = None
+            page.wait_for_timeout(300)
+            continue
+        labels = _card_labels(page)
+        snapshot = (page.url, tuple(labels))
+        if (labels and snapshot == previous and page.url != original_url
+                and all(_endpoints(label) == endpoints[::-1] for label in labels)):
+            try:
+                cards = [parse_card_label(label) for label in labels]
+            except BrowserParseError:
+                pass
+            else:
+                # Account for the return page opened by the click even though
+                # it required no second navigation. Keep the same page cap.
+                _consume_query_slot()
+                _LIVE_RETURNS += 1
+                return cards
+        previous = snapshot
+        page.wait_for_timeout(300)
+    return []
+
+
 def fetch_rendered(url, return_date=None):
     """Return normalized one-way or fully verified round-trip cards."""
     page = _page()
@@ -489,6 +548,7 @@ def fetch_rendered(url, return_date=None):
         if candidate_index:
             _load_cards(page, url)
         try:
+            original_url = page.url
             if not _click_card(page, outbound["_label"]):
                 raise BrowserParseError("Nie znaleziono wybranej karty wylotowej Google")
             heading_confirmed = True
@@ -496,8 +556,18 @@ def fetch_rendered(url, return_date=None):
                 page.get_by_role("heading", name="Returning flights", exact=True).wait_for(timeout=25000)
             except Exception:
                 heading_confirmed = False
+            inbound_cards = []
+            if heading_confirmed:
+                try:
+                    inbound_cards = _live_returns(page, outbound, original_url)
+                except (BrowserBlockedError, BrowserCapacityError):
+                    raise
+                except Exception:
+                    # The page can change while inspecting a client-side transition.
+                    pass
             return_url = page.url
-            inbound_cards = _load_cards(page, return_url, returning=True)
+            if not inbound_cards:
+                inbound_cards = _load_cards(page, return_url, returning=True)
             endpoints = _endpoints(outbound["_label"])
             inbound_cards = [card for card in inbound_cards
                              if card["_label"] != outbound["_label"] and

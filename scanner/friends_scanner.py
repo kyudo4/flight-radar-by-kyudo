@@ -1243,7 +1243,7 @@ def fetch_preferences(user_id):
     ) from last_error
 
 
-def save_offer(task, flight):
+def offer_payload(task, flight):
     trip_type_value = task.get("trip_type") or ("round_trip" if task.get("return_date") else "one_way")
     tags = list(flight.get("tags") or [])
     source_is_google = "google" in str(flight.get("source") or "Google Flights").lower()
@@ -1257,6 +1257,48 @@ def save_offer(task, flight):
     verification_status = "verified" if verified else "pending_verification"
     verification_note = "" if verified else "Oferta nie pochodzi z potwierdzonego odczytu Google Flights"
     payload = {"fingerprint": offer_fingerprint(task, flight), "source": flight.get("source") or "Google Flights (cena na żywo)", "route": "%s → %s" % (task["origin"], task["dest"]), "origin": task["origin"], "destination": task["dest"], "travel_date": task["date"], "return_date": task.get("return_date"), "trip_type": trip_type_value, "cabin": task["cabin"].upper().replace("-", "_"), "airline": flight.get("airline", ""), "airline_name": flight.get("airline_name", ""), "price_pln": flight.get("price_pln"), "duration_minutes": round((flight.get("duration_h") or 0) * 60) or None, "stops": flight.get("stops"), "departure": flight.get("departure", ""), "aircraft": flight.get("aircraft", ""), "tags": tags, "verification_status": verification_status, "verification_note": verification_note, "link": flight.get("link", ""), "last_seen_at": datetime.utcnow().isoformat() + "Z", "raw": flight}
+    return payload
+
+
+def save_rendered_batch(task, flights, related):
+    """Save shared, already verified cards once. Return only this task's cache."""
+    pending = {}
+    collisions = set()
+    for flight in flights:
+        if not flight.get("rendered_card"):
+            continue
+        if task.get("return_date") and not flight.get("round_trip_verified"):
+            continue
+        if not any(budget_ok(flight, m["filters"]) and quality(flight, m["filters"]) for m in related):
+            continue
+        key = offer_fingerprint(task, flight)
+        if key in pending and pending[key] != flight:
+            # Two prices or links under one identity must retain the original
+            # sequential semantics, never overwrite a cheaper card in a dict.
+            collisions.add(key)
+        pending[key] = flight
+
+    records = [offer_payload(task, f) for k, f in pending.items() if k not in collisions]
+    saved = {}
+    for start in range(0, len(records), 50):
+        batch = records[start:start+50]
+        try:
+            rows = api("POST", "rpc/save_radar_fares", body={"p_fares": batch})
+            by_key = {r["fingerprint"]:r for r in rows}
+            for record in batch:
+                row = by_key.get(record["fingerprint"])
+                if row and row.get("id") and row.get("price_pln") == record["price_pln"]:
+                    saved[record["fingerprint"]] = row
+                    PRICE_HISTORY_LAST[row["id"]] = row["price_pln"]
+        except Exception as exc:
+            # Older schemas and individual row errors fall back to save_offer.
+            log("Brak zapisu grupowego (%s); używam pojedynczych zapisów" % type(exc).__name__)
+            break
+    return saved
+
+
+def save_offer(task, flight):
+    payload = offer_payload(task, flight)
     try:
         rows = api("POST", "flight_offers", body=payload, params={"on_conflict": "fingerprint"})
     except urllib.error.HTTPError as exc:
@@ -1456,7 +1498,7 @@ def send_due_alert(match, offer, monitor, connection):
     return True
 
 
-def process_candidate(monitor, task, flight, previous=None, preferences=None, market_prices=None, verification_cache=None):
+def process_candidate(monitor, task, flight, previous=None, preferences=None, market_prices=None, verification_cache=None, saved_offer=None):
     filters = monitor.get("filters") or {}
     verification_cache = verification_cache if verification_cache is not None else {}
     if not budget_ok(flight, filters):
@@ -1524,7 +1566,7 @@ def process_candidate(monitor, task, flight, previous=None, preferences=None, ma
                     previous_prices.append(int(value))
     # Another date's lower price must never suppress saving this exact fare.
     # Per-match Telegram dedupe and price-drop rules are applied below.
-    offer = save_offer(task, flight)
+    offer = saved_offer or save_offer(task, flight)
     row = next((x for x in active_previous if x["offer_id"] == offer["id"]), None)
     previously_notified_generation = int((row or {}).get("notified_generation") or 0)
     new_filter_scope = bool(row and previously_notified_generation < monitor_generation)
@@ -1665,6 +1707,9 @@ def run_reserved_scan(remaining=None):
     preference_cache = {}
     verification_cache = {}
     scan_started_monotonic = time.monotonic()
+    initial_pages, initial_reuse, initial_errors = gflights.google_browser.scan_counters()
+    source_seconds = 0.0
+    batched_fares = 0
     try:
         # Preferencje są częścią reguł alertu. Jeżeli baza nie pozwala ich
         # odczytać, kończymy przed pierwszym zapytaniem Google zamiast oceniać
@@ -1700,7 +1745,11 @@ def run_reserved_scan(remaining=None):
             reports = defaultdict(lambda: defaultdict(int))
             task_failed = False
             try:
-                _level, flights = fetch_task(task)
+                started = time.perf_counter()
+                try:
+                    _level, flights = fetch_task(task)
+                finally:
+                    source_seconds += time.perf_counter() - started
                 source_errors_in_row, source_error_routes = reset_source_error_streak()
             except gflights.BlockedError as exc:
                 # Jedna twarda blokada zatrzymuje cały kolektor Google. Kolejne
@@ -1738,7 +1787,17 @@ def run_reserved_scan(remaining=None):
                 # filters. Preferred carriers are ordered first, but neither
                 # another group nor another card from the same carrier may be
                 # hidden before budget/time/stops are checked.
-                for flight in gflights.cheapest_picks(flights, preferred_codes):
+                ordered = gflights.cheapest_picks(flights, preferred_codes)
+                try:
+                    saved_fares = save_rendered_batch(task, ordered, related)
+                except (KeyError, TypeError, ValueError, OverflowError) as exc:
+                    log("Nie udało się przygotować grupy (%s); sprawdzam oferty osobno" % type(exc).__name__)
+                    saved_fares = {}
+                batched_fares += len(saved_fares)
+                for flight in ordered:
+                    saved_offer = None
+                    if saved_fares and flight.get("rendered_card"):
+                        saved_offer = saved_fares.get(offer_fingerprint(task, flight))
                     for monitor in related:
                         try:
                             if monitor["id"] not in history_cache:
@@ -1749,6 +1808,7 @@ def run_reserved_scan(remaining=None):
                                 preference_cache[user_id],
                                 market_prices=observations[monitor["id"]],
                                 verification_cache=verification_cache,
+                                saved_offer=saved_offer,
                             )
                             # The rendered fallback can correct an initially rejected duration.
                             reason = "matched" if added else rejection(flight, monitor["filters"])
@@ -1883,6 +1943,11 @@ def run_reserved_scan(remaining=None):
             "blocked": blocked,
             "error": " | ".join(task_errors)[:500] or None,
         }, params={"id": "eq." + run["id"]})
+        pages, reused, early_errors = gflights.google_browser.scan_counters()
+        log("Wydajność: odczyt źródła %.1f s, strony Chrome %d, powroty bez przeładowania %d, "
+            "skrócone oczekiwania na błędach %d, oferty zapisane grupowo %d" % (
+                source_seconds, pages - initial_pages, reused - initial_reuse,
+                early_errors - initial_errors, batched_fares))
         log("Wykonane zapytania: %d/%d zaplanowanych, udane: %d, błędy źródła: %d, pozostałe: %d, pokrycie: %.2f%%" % (
             executed_count, selected_count, successful_google_tasks, failed_google_tasks, deferred_count, coverage_percent))
         log("Oferty: %d, alerty Telegram dodane do kolejki: %d" % (offers_count, sent_count))
