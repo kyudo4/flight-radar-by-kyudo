@@ -20,8 +20,8 @@ def main():
             raise RuntimeError("Production Google collector returned no fares for the source check")
         for flight in flights[:3]:
             print("SOURCE_OFFER", flight["airline_name"], flight["price_pln"], flight["duration_h"], flush=True)
-    except gflights.BlockedError:
-        radar.register_google_block("diagnostyka źródła")
+    except gflights.BlockedError as exc:
+        radar.register_google_block("diagnostyka źródła", reason=exc)
         print("SOURCE_BLOCKED: Google zatrzymał odczyt. Nie ponawiam próby.", flush=True)
         raise
     except Exception:

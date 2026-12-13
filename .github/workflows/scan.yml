@@ -101,8 +101,6 @@ jobs:
           # turn every hour into another full Google sweep.
           MAX_STANDARD_QUERIES: ${{ (github.event.schedule == '47 * * * *' || github.event.schedule == '*/15 * * * *') && '400' || '800' }}
           MAX_FIRST_QUERIES: ${{ (github.event.schedule == '47 * * * *' || github.event.schedule == '*/15 * * * *') && '30' || '150' }}
-          MAX_STANDARD_CEILING: ${{ (github.event.schedule == '47 * * * *' || github.event.schedule == '*/15 * * * *') && '400' || '800' }}
-          MAX_FIRST_CEILING: ${{ (github.event.schedule == '47 * * * *' || github.event.schedule == '*/15 * * * *') && '30' || '150' }}
           GOOGLE_REQUEST_DELAY_SECONDS: "1.5"
           MAX_SCAN_RUNTIME_SECONDS: "1200"
           ALLOW_SCAN_CONTINUATION: ${{ github.event.schedule == '17 */6 * * *' || github.event.schedule == '47 * * * *' }}

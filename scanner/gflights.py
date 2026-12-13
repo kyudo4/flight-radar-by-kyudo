@@ -120,9 +120,11 @@ def _fetch_server(origin, dest, date, seat="business", return_date=None, timeout
     # ścieżki reCAPTCHA w kodzie, mimo że użytkownik nie widzi CAPTCHA.
     visible_head = re.sub(r"<script\b[^>]*>.*?</script\s*>", " ", body[:800000], flags=re.I | re.S)
     visible_head = re.sub(r"<style\b[^>]*>.*?</style\s*>", " ", visible_head, flags=re.I | re.S).lower()
-    block_markers = ("before you continue", "captcha", "unusual traffic", "not a robot", "automated queries")
-    if status != 200 or any(marker in visible_head for marker in block_markers):
-        raise BlockedError("Google consent/CAPTCHA wall / status %s" % status)
+    reason = google_browser.block_reason(re.sub(r"<[^>]*>", " ", visible_head))
+    if not reason and re.search(r"""<form\b[^>]*\bid=['"]captcha-form['"]""", visible_head):
+        reason = "captcha_form"
+    if status != 200 or reason:
+        raise BlockedError("Google: %s; HTTP %s, odczyt HTML" % (reason or "http_status", status))
     try:
         parsed = google_parser.parse(body, origin=origin, destination=dest, return_date=return_date)
     except google_parser.GoogleNoFlights:

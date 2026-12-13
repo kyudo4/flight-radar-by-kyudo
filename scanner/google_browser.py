@@ -168,6 +168,41 @@ def _visible_body_text(page):
         return ""
 
 
+def block_reason(text):
+    """Return only a fixed diagnostic code, never the challenge text or URL."""
+    body = " ".join(text.casefold().split())
+    for marker, reason in (
+        ("unusual traffic", "unusual_traffic"), ("automated queries", "automated_queries"),
+        ("not a robot", "robot_check"), ("verify you are human", "human_check"),
+        ("verify that you are human", "human_check"), ("before you continue to google", "consent"),
+    ):
+        if marker in body:
+            return reason
+    # A privacy notice alone isn't a challenge. Keep a bare CAPTCHA page
+    # or explicit verification instructions as a hard stop, even on HTTP 200.
+    if "captcha" in body:
+        if re.fullmatch(r"(?:google )?(?:re)?captcha[\s.:!]*", body):
+            return "captcha"
+        if re.search(r"\b(?:complete|solve|enter|verify|pass|fill (?:out|in))\b.{0,60}\b(?:re)?captcha\b"
+                     r"|\b(?:re)?captcha (?:required|verification|challenge|check|failed)\b", body):
+            return "captcha"
+    return None
+
+
+def _check_block(page, body, stage):
+    reason = block_reason(body)
+    if not reason and hasattr(page, "main_frame"):
+        # A visible challenge is sufficient even with no readable body text.
+        challenge = page.locator(
+            'form#captcha-form:visible, iframe[title*="recaptcha challenge" i]:visible, '
+            'iframe[src*="/recaptcha/"][src*="size=normal"]:visible'
+        )
+        if challenge.count():
+            reason = "captcha_widget"
+    if reason:
+        raise BrowserBlockedError("Google: %s (%s)" % (reason, stage))
+
+
 def _dismiss_consent(page):
     """Close Google's current consent interstitial before reading results.
 
@@ -193,7 +228,7 @@ def _dismiss_consent(page):
             return True
         except Exception:
             continue
-    raise BrowserBlockedError("Google pokazał ekran zgody bez obsługiwanego przycisku")
+    raise BrowserBlockedError("Google: consent (ekran zgody)")
 
 
 def _wait_for_cards(page, timeout_ms=25000, *, retry_available=False):
@@ -215,6 +250,8 @@ def _wait_for_cards(page, timeout_ms=25000, *, retry_available=False):
     transient_error = False
     while time.monotonic() < deadline:
         labels = _card_labels(page)
+        body = _visible_body_text(page)
+        _check_block(page, body, "wyniki")
         if labels:
             # Google exposes clickable skeletons before filling in prices.
             # Reloading immediately repeats the same incomplete render.
@@ -224,9 +261,6 @@ def _wait_for_cards(page, timeout_ms=25000, *, retry_available=False):
                 except BrowserParseError:
                     continue
                 return labels
-        body = _visible_body_text(page)
-        if any(marker in body for marker in ("unusual traffic", "not a robot", "captcha", "automated queries")):
-            raise BrowserBlockedError("Google wstrzymał automatyczne odczyty")
         transient_error = "something went wrong" in body or ("no results returned" in body and "reload" in body)
         # A persistent explicit reload prompt is different from a slow page.
         # Give the final attempt the entire window, even on an error shell.
@@ -379,11 +413,12 @@ def _load_cards(page, url, returning=False):
     """Load cards with bounded retries for Google's slow/consent renders."""
     last_error = None
     for attempt in range(3):
+        response = None
         try:
             _consume_query_slot()
             response = page.goto(url, wait_until="domcontentloaded", timeout=45000)
             if getattr(response, "status", None) in {403, 409, 429, 503}:
-                raise BrowserBlockedError("Google wstrzymał odczyt: HTTP %s" % response.status)
+                raise BrowserBlockedError("Google: http_status")
             _dismiss_consent(page)
             # Wait for the actual cards below; headings also appear on
             # incomplete/error shells and can otherwise waste another 25 s.
@@ -403,7 +438,11 @@ def _load_cards(page, url, returning=False):
             last_error = BrowserParseError(
                 "Google zwrócił karty bez pełnej ceny/czasu/przesiadek"
             )
-        except (BrowserBlockedError, BrowserNoFlightsError):
+        except BrowserBlockedError as exc:
+            status = getattr(response, "status", None) or "?"
+            phase = "powrót" if returning else "wylot"
+            raise BrowserBlockedError("%s; HTTP %s, %s, próba %d" % (exc, status, phase, attempt+1)) from exc
+        except BrowserNoFlightsError:
             raise
         except BrowserCapacityError:
             # Capacity is a deliberate global safety stop, not a malformed
@@ -416,9 +455,7 @@ def _load_cards(page, url, returning=False):
                 body = " ".join(page.locator("body").inner_text(timeout=5000).lower().split())
             except Exception:
                 body = ""
-            if any(marker in body for marker in (
-                    "unusual traffic", "not a robot", "captcha", "before you continue")):
-                raise BrowserBlockedError("Google pokazał blokadę w awaryjnym Chrome") from exc
+            _check_block(page, body, "błąd odczytu")
         if attempt < 2:
             # The first post-consent navigation on a cold GitHub runner can
             # need more time for Google's result RPC. Keep this bounded so a
@@ -498,8 +535,7 @@ def _live_returns(page, outbound, original_url):
     previous = None
     for _ in range(5):
         body = _visible_body_text(page)
-        if any(s in body for s in ("unusual traffic", "not a robot", "captcha", "automated queries")):
-            raise BrowserBlockedError("Google wstrzymał automatyczne odczyty")
+        _check_block(page, body, "lista powrotów")
         if "something went wrong" in body or "no results returned" in body:
             return []
         if page.locator('[role="progressbar"]:visible, [aria-busy="true"]:visible').count():

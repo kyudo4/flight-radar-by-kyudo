@@ -231,21 +231,23 @@ przechodzą do klas, które mają zadania. Identyczne zadania są wykonywane tyl
 Kolejka jest stronicowana,
 więc duża liczba monitorów nie ucina jej po pierwszych 20 000 rekordów.
 
-Standardowy limit głównego skanu wynosi obecnie 800 zapytań. Cogodzinny proces naprawczy
+Standardowy limit głównego skanu wynosi obecnie 800 + 150 First. Cogodzinny proces naprawczy
 ma osobny, mniejszy budżet 400 + 30 First, aby ponawiać błędne pozycje bez uruchamiania kolejnego
 pełnego przebiegu. Przycisk administratora „Uruchom zaległe skany” wymusza tylko oczekujące
-pozycje, a „Przeskanuj pełną kolejkę” przechodzi bieżącą kolejkę w ramach limitu 800 + 150.
-Po pierwszym 403/429/503, CAPTCHA albo consent wall bieżący przebieg
-kończy się natychmiast, a kolejny schodzi co najmniej o połowę (nie ma bezmyślnego
-ponawiania zablokowanego żądania). Historia limitów i blokad jest zapisana w `scan_runs`.
+pozycje, a „Skanuj z większym limitem” poza okresem wznowienia ma limit 1000 + 200 First.
+Po pierwszym 403/409/429/503, CAPTCHA albo nieobsługiwanym ekranie zgody odczyt
+zatrzymuje się na 6 godzin. Skan monitorów zaczyna ponownie od maksymalnie 4 kombinacji
+standardowych i 1 First. To kombinacje tras, dat i klas, nie liczba pobrań stron.
+Dwie kolejne niepuste partie na tym samym etapie, z poprawnym odczytem i zapisaniem
+wszystkich wybranych pozycji, podnoszą limit o jeden etap (patrz `RECOVERY_LIMITS`).
+Dotyczy to także ręcznych uruchomień. Etap zapisuje się w `scan_runs.sources.recovery_stage`.
 
 Po zmianie filtrów monitor zapisuje moment rozpoczęcia nowego zakresu. Oferty znalezione
 po tej zmianie nie są odrzucane tylko dlatego, że na tej samej trasie i linii istniała
 wcześniej oferta w innym dniu za tę samą cenę. Deduplikacja między różnymi dniami nadal
 działa w obrębie bieżącego zakresu filtrów.
 Opóźnienie między zapytaniami pozostaje włączone. Wartości można zmienić przez
-`MAX_STANDARD_QUERIES`, `MAX_FIRST_QUERIES`, `MAX_STANDARD_CEILING`,
-`MAX_FIRST_CEILING`, `QUERY_RAMP_STANDARD_STEP`, `QUERY_RAMP_FIRST_STEP` oraz
+`MAX_STANDARD_QUERIES`, `MAX_FIRST_QUERIES` oraz
 `GOOGLE_REQUEST_DELAY_SECONDS`.
 
 Odpowiedź Google `409` jest traktowana jak blokada już przy pierwszym żądaniu.

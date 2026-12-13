@@ -109,6 +109,26 @@ class PerformanceTests(unittest.TestCase):
             with self.assertRaises(browser.BrowserBlockedError):
                 browser._live_returns(page, browser.parse_card_label(OUT), "previous")
 
+    def test_recaptcha_notice_is_not_a_challenge_while_waiting_for_real_fares(self):
+        page = Page()
+        with patch.object(browser, "_visible_body_text", return_value="Protected by reCAPTCHA. Privacy - Terms"), \
+                patch.object(browser, "_card_labels", side_effect=[[], [OUT]]):
+            self.assertEqual(browser._wait_for_cards(page), [OUT])
+
+    def test_challenge_stops_even_with_stale_cards_and_only_logs_safe_reason(self):
+        for message, reason in [("CAPTCHA", "captcha"), ("Please complete the CAPTCHA", "captcha"),
+                                ("Unusual traffic", "unusual_traffic"), ("I'm not a robot", "robot_check"),
+                                ("automated queries", "automated_queries")]:
+            page = Page()
+            with patch.object(browser, "_visible_body_text", return_value=message), \
+                    patch.object(browser, "_card_labels", return_value=[OUT]), \
+                    patch.object(browser, "_QUERY_COUNT", 0):
+                with self.assertRaisesRegex(browser.BrowserBlockedError, reason):
+                    browser._load_cards(page, page.url)
+                self.assertEqual(page.visits, 1)
+        sensitive = "Unusual traffic. Address: 192.0.2.1 /?token=secret"
+        self.assertEqual(browser.block_reason(sensitive), "unusual_traffic")
+
     def test_bounded_write_matches_by_identity_not_order(self):
         flights = fares(51)
         with patch.dict(scanner.PRICE_HISTORY_LAST, clear=True), patch.object(scanner, "api", side_effect=store) as api:

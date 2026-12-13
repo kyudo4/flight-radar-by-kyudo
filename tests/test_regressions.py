@@ -714,20 +714,27 @@ class FlightRadarRegressionTests(unittest.TestCase):
             "return_to": (date.today() + timedelta(days=2)).isoformat(), "trip_type": "round_trip", "cabin": "BUSINESS"}}
         self.assertEqual(scanner.monitor_combinations(monitor), [])
 
-    def test_query_ramp_drops_after_google_block_and_grows_after_healthy_runs(self):
-        with patch.object(scanner, "api", return_value=[{"status": "blocked", "blocked": True, "standard_limit": 320, "first_limit": 18}]):
-            reduced = scanner.adaptive_query_limits()
-        self.assertEqual(reduced, {"standard": 160, "first": 9})
-        with patch.object(scanner, "api", return_value=[
-            {"status": "ok", "blocked": False, "standard_limit": 240, "first_limit": 12},
-            {"status": "ok", "blocked": False, "standard_limit": 200, "first_limit": 10},
-            {"status": "partial", "blocked": False, "standard_limit": 160, "first_limit": 8},
-        ]):
-            increased = scanner.adaptive_query_limits()
-            self.assertEqual(increased, {"standard": 800, "first": 150})
-
+    def test_query_ramp_needs_two_complete_google_batches(self):
+        block = {"status": "blocked", "blocked": True, "standard_limit": 320, "first_limit": 18}
+        clean = {"status": "partial", "query_count": 5, "selected_count": 5, "failed_count": 0,
+                 "sources": {"recovery_stage": 0, "google": "ok"}}
+        small = {"standard": 4, "first": 1, "stage": 0}
+        for rows in ([block], [clean,block], [clean], [], [dict(clean, query_count=4),clean],
+                     [dict(clean, failed_count=1),clean], [dict(clean, query_count=0, selected_count=0),clean],
+                     [dict(clean, status="error"),clean], [dict(clean, blocked=True),clean]):
+            with self.subTest(rows=rows), patch.object(scanner, "api", return_value=rows), patch.object(scanner, "FULL_QUEUE_SCAN", True):
+                self.assertEqual(scanner.adaptive_query_limits(), small)
         with patch.object(scanner, "api", side_effect=RuntimeError("history unavailable")):
-            self.assertEqual(scanner.adaptive_query_limits(), {"standard": 60, "first": 4})
+            self.assertEqual(scanner.adaptive_query_limits(), small)
+        with patch.object(scanner, "api", return_value=[clean,clean]):
+            self.assertEqual(scanner.adaptive_query_limits(), {"standard":8,"first":2,"stage":1})
+        next_stage = dict(clean, sources={"recovery_stage":1, "google":"ok"})
+        self.assertEqual(scanner.recovery_stage([next_stage, clean]), 1)
+        self.assertEqual(scanner.recovery_stage([block, next_stage]), 0)
+        for step in range(len(scanner.RECOVERY_LIMITS)):
+            good = dict(clean, sources={"recovery_stage":step, "google":"ok"})
+            self.assertEqual(scanner.recovery_stage([good,good]), step+1)
+            self.assertEqual(scanner.recovery_stage([dict(good, failed_count=1),good]), step)
 
     def test_monitor_rejects_more_than_five_airports_per_side(self):
         monitor = {

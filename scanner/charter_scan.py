@@ -348,8 +348,8 @@ def run(catalog_only=False):
             break
         try:
             _, onward[key] = gflights.fetch_gf(*key, seat="economy")
-        except gflights.BlockedError:
-            radar.register_google_block("doloty do czarterów")
+        except gflights.BlockedError as exc:
+            radar.register_google_block("doloty do czarterów", reason=exc)
             break
         except gflights.SourceCapacityError:
             break

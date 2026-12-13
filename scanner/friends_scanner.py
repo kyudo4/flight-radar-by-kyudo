@@ -26,12 +26,6 @@ INITIAL_STANDARD = max(1, min(1000, int(os.environ.get("MAX_STANDARD_QUERIES", "
 INITIAL_FIRST = max(1, min(200, int(os.environ.get("MAX_FIRST_QUERIES", "150"))))
 MAX_STANDARD = INITIAL_STANDARD
 MAX_FIRST = INITIAL_FIRST
-STANDARD_CEILING = max(INITIAL_STANDARD, min(1000, int(os.environ.get("MAX_STANDARD_CEILING", "800"))))
-FIRST_CEILING = max(INITIAL_FIRST, min(200, int(os.environ.get("MAX_FIRST_CEILING", "150"))))
-STANDARD_STEP = max(1, min(200, int(os.environ.get("QUERY_RAMP_STANDARD_STEP", "40"))))
-FIRST_STEP = max(1, min(50, int(os.environ.get("QUERY_RAMP_FIRST_STEP", "2"))))
-STANDARD_FLOOR = max(1, min(INITIAL_STANDARD, int(os.environ.get("QUERY_BLOCK_FLOOR_STANDARD", "60"))))
-FIRST_FLOOR = max(1, min(INITIAL_FIRST, int(os.environ.get("QUERY_BLOCK_FLOOR_FIRST", "4"))))
 MAX_AIRPORTS_PER_SIDE = 5
 MAX_MONITOR_COMBINATIONS = 5000
 MAX_MONITOR_DATE_WINDOW_DAYS = 14
@@ -443,48 +437,53 @@ def fetch_all_rows(path, params, page_size=1000):
         offset += page_size
 
 
-def adaptive_query_limits():
-    """Dobiera limit na ten przebieg i reaguje na opór Google.
+# Persist the stage, not just the effective limit: hourly and manual scans
+# have different caps. Never let a manual full pass skip the recovery steps.
+RECOVERY_LIMITS = ((4, 1), (8, 2), (16, 3), (32, 5), (64, 10), (120, 18),
+                   (200, 30), (300, 45), (400, 60), (550, 90), (700, 120))
 
-    Zdrowe przebiegi zwiększają limit małymi krokami. Pierwszy 409/403/429/503
-    albo consent/CAPTCHA zapisuje przebieg jako zablokowany, a następny start
-    schodzi co najmniej do bezpiecznego poziomu. Dzięki temu limit nie jest
-    bezmyślnie podbijany po blokadzie i nie ma ponawiania zablokowanego żądania.
-    """
-    if FULL_QUEUE_SCAN:
-        # Jednorazowe przejście administracyjne nie korzysta z rampowania ani
-        # z poprzedniego limitu po blokadzie. Nadal obowiązuje bezpieczne
-        # zatrzymanie po CAPTCHA/błędzie struktury w pętli pobierania.
-        return {"standard": FULL_QUEUE_STANDARD_LIMIT, "first": FULL_QUEUE_FIRST_LIMIT}
-    limits = {"standard": INITIAL_STANDARD, "first": INITIAL_FIRST}
-    try:
-        recent = api("GET", "scan_runs", params={
-            "select": "status,blocked,standard_limit,first_limit,started_at",
-            "status": "not.in.(queued,running)",
-            "finished_at": "not.is.null",
-            "order": "started_at.desc", "limit": "6",
-        })
-    except Exception as exc:
-        log("Nie udało się odczytać historii rampowania; używam limitu startowego: %s" % str(exc)[:120])
-        return {"standard": STANDARD_FLOOR, "first": FIRST_FLOOR}
+
+def recovery_stage(recent):
+    """Two complete Google batches at the same stage earn the next step."""
     if not recent:
-        return limits
+        return 0
     latest = recent[0]
-    latest_standard = int(latest.get("standard_limit") or INITIAL_STANDARD)
-    latest_first = int(latest.get("first_limit") or INITIAL_FIRST)
     if latest.get("blocked") or latest.get("status") == "blocked":
-        return {"standard": max(STANDARD_FLOOR, min(STANDARD_CEILING, latest_standard // 2)),
-                "first": max(FIRST_FLOOR, min(FIRST_CEILING, latest_first // 2))}
-    # A deliberate operator increase in the workflow must take effect even
-    # when the previous run stored the old, lower limit. A blocked run uses
-    # the safety branch above and halves its last known limit instead.
-    limits["standard"] = max(STANDARD_FLOOR, min(STANDARD_CEILING, max(INITIAL_STANDARD, latest_standard)))
-    limits["first"] = max(FIRST_FLOOR, min(FIRST_CEILING, max(INITIAL_FIRST, latest_first)))
-    healthy = [row for row in recent[:3] if row.get("status") == "ok" and not row.get("blocked")]
-    if len(healthy) == 3:
-        limits["standard"] = min(STANDARD_CEILING, limits["standard"] + STANDARD_STEP)
-        limits["first"] = min(FIRST_CEILING, limits["first"] + FIRST_STEP)
-    return limits
+        return 0
+    stage = (latest.get("sources") or {}).get("recovery_stage")
+    if not isinstance(stage, int) or not 0 <= stage <= len(RECOVERY_LIMITS):
+        return 0
+    if stage == len(RECOVERY_LIMITS):
+        return stage
+    for row in recent[:2]:
+        source = row.get("sources") or {}
+        if (row.get("blocked") or row.get("status") not in {"ok", "partial"}
+                or source.get("recovery_stage") != stage or source.get("google") != "ok"
+                or not row.get("query_count") or row["query_count"] != row.get("selected_count")
+                or row.get("failed_count") != 0):
+            return stage
+    return stage + 1 if len(recent) >= 2 else stage
+
+
+def adaptive_query_limits():
+    try:
+        # Empty runs, paused jobs and unrelated errors cannot hide a block.
+        recent = api("GET", "scan_runs", params={
+            "select": "status,blocked,query_count,selected_count,failed_count,sources",
+            "or": "(status.eq.blocked,blocked.eq.true,query_count.gt.0)",
+            "finished_at": "not.is.null", "order": "finished_at.desc", "limit": "2",
+        })
+        stage = recovery_stage(recent)
+    except Exception as exc:
+        log("Brak historii skanów (%s); używam limitu kontrolnego" % type(exc).__name__)
+        stage = 0
+    if stage < len(RECOVERY_LIMITS):
+        standard, first = RECOVERY_LIMITS[stage]
+        return {"standard": min(INITIAL_STANDARD, standard), "first": min(INITIAL_FIRST, first),
+                "stage": stage}
+    if FULL_QUEUE_SCAN:
+        return {"standard": FULL_QUEUE_STANDARD_LIMIT, "first": FULL_QUEUE_FIRST_LIMIT, "stage": stage}
+    return {"standard": INITIAL_STANDARD, "first": INITIAL_FIRST, "stage": stage}
 
 
 def mark_stale_offers():
@@ -1655,7 +1654,12 @@ def run_reserved_scan(remaining=None):
             error = "Kolejka monitora %s: %s" % (monitor["id"], str(exc)[:160])
             sync_errors.append(error)
             log("Nie udało się odświeżyć kolejki monitora: %s" % error)
-    if FORCE_SCAN and os.getenv("FAILED_ONLY") != "true":
+    limits = adaptive_query_limits()
+    stage = limits.pop("stage")
+    recovering = stage < len(RECOVERY_LIMITS)
+    if recovering:
+        log("Ostrożne wznowienie Google: etap %d/%d" % (stage + 1, len(RECOVERY_LIMITS)))
+    if FORCE_SCAN and not recovering and os.getenv("FAILED_ONLY") != "true":
         force_due_scan_items(active, now)
         log("Ręczny start: wymuszono sprawdzenie kolejki aktywnych monitorów")
 
@@ -1666,7 +1670,6 @@ def run_reserved_scan(remaining=None):
     active_by_id = {m["id"]: m for m in active}
     for item in all_due_items:
         item["user_id"] = active_by_id[item["monitor_id"]]["user_id"]
-    limits = adaptive_query_limits()
     if os.getenv("WATCHDOG") == "true":
         limits = {"standard":min(400,limits["standard"]), "first":min(30,limits["first"])}
     if remaining is not None:
@@ -1760,10 +1763,11 @@ def run_reserved_scan(remaining=None):
             except gflights.BlockedError as exc:
                 # Jedna twarda blokada zatrzymuje cały kolektor Google. Kolejne
                 # pozycje pozostają zaległe i wrócą w następnym przebiegu.
-                task_errors.append(task_error(task, exc))
-                log("Przerwano Google po wykryciu blokady: %s" % task_errors[-1])
+                # The history field is bounded: always keep the actual stop reason first.
+                task_errors.insert(0, task_error(task, exc))
+                log("Przerwano Google po wykryciu blokady: %s" % task_errors[0])
                 blocked = True
-                blocked_at = register_google_block("skan monitorów", run["id"])
+                blocked_at = register_google_block("skan monitorów", run["id"], exc)
                 break
             except gflights.SourceCapacityError as exc:
                 task_errors.append("Google [%s]: %s; pozostałe kombinacje zachowano na kolejny skan" % (task_label(task), str(exc)[:180]))
@@ -1833,9 +1837,9 @@ def run_reserved_scan(remaining=None):
                                     report.update(near=price,reason=reason)
                             offers_count += added; sent_count += sent
                         except gflights.BlockedError as exc:
-                            task_errors.append(task_error(task, exc))
+                            task_errors.insert(0, task_error(task, exc))
                             blocked = True
-                            blocked_at = register_google_block("weryfikacja oferty", run["id"])
+                            blocked_at = register_google_block("weryfikacja oferty", run["id"], exc)
                             break
                         except Exception as exc:
                             task_errors.append("%s-%s-%s/%s: %s" % (task["origin"], task["dest"], task["date"], monitor["id"], str(exc)[:120]))
@@ -1957,6 +1961,7 @@ def run_reserved_scan(remaining=None):
             "coverage_percent": coverage_percent,
             "offer_count": offers_count,
             "sources": {"watchdog": os.getenv("WATCHDOG") == "true",
+                        "recovery_stage": stage,
                         "google": "blocked" if blocked else "error" if source_unavailable else
                         "partial" if failed_google_tasks or source_capacity_reached else "ok" if successful_google_tasks else "idle",
                         "rss": {name:bool(value.get("ok")) for name,value in rss.FEED_STATUS.items()},
@@ -1974,7 +1979,7 @@ def run_reserved_scan(remaining=None):
             executed_count, selected_count, successful_google_tasks, failed_google_tasks, deferred_count, coverage_percent))
         log("Oferty: %d, alerty Telegram dodane do kolejki: %d" % (offers_count, sent_count))
         if blocked:
-            raise ScanBlockedRun("Google zablokował skan; kolejny przebieg pozostaje na bezpiecznym limicie")
+            raise ScanBlockedRun("Google wstrzymał odczyt. Przerwa 6 h; wznowienie od małej partii.")
         if source_unavailable:
             raise ScanSourceRun("Google zmienił lub zwrócił uszkodzoną strukturę danych; skan został bezpiecznie zatrzymany")
         if final_status == "partial":
@@ -1984,6 +1989,8 @@ def run_reserved_scan(remaining=None):
             # here prevents GitHub from sending a false "scan failed" email
             # when the scanner safely reaches its runtime/query budget.
             log("Skan częściowy: pozostałe pozycje pozostają w kolejce i wrócą w kolejnym przebiegu")
+        if recovering:
+            return None
         return continuation_budget(attempted, executed_count, completed_tasks, runtime_limit_reached,
                                    source_degraded or source_capacity_reached or bool(sync_errors), limits)
     except ScanBlockedRun:
@@ -2053,11 +2060,14 @@ def google_scan_paused():
     return True
 
 
-def register_google_block(source, run_id=None):
+def register_google_block(source, run_id=None, reason=None):
     """Persist immediately, before RSS/notification work or closing the browser."""
     at = datetime.now(timezone.utc).isoformat()
-    body = {"status": "blocked", "blocked": True, "finished_at": at,
-            "error": "Google wstrzymał odczyt: " + source}
+    detail = "Google wstrzymał odczyt: " + source
+    if reason:
+        detail += " — " + str(reason)[:180]
+    log(detail)
+    body = {"status": "blocked", "blocked": True, "finished_at": at, "error": detail}
     if run_id:
         api("PATCH", "scan_runs", body=body, params={"id": "eq." + run_id})
     else:
