@@ -193,10 +193,21 @@ create table net._http_response(id bigint,status_code int);
 create function net.http_post(url text,headers jsonb,body jsonb,timeout_milliseconds int)
 returns bigint language sql as $$ select 321::bigint $$;
 create schema cron;
-create function cron.schedule(text,text,text) returns int language sql as $$ select 1 $$;
+create table cron.job(jobid bigint generated always as identity, jobname text unique,
+  schedule text, command text, active boolean default true);
+create function cron.schedule(text,text,text) returns bigint language sql as $$
+  insert into cron.job(jobname,schedule,command) values($1,$2,$3)
+  on conflict(jobname) do update set schedule=excluded.schedule, command=excluded.command
+  returning jobid
+$$;
+select cron.schedule('flight-radar-heartbeat','8,23,38,53 * * * *','select radar_private.wake_radar()');
 \set clock_sql `sed '/^create extension/d' ../supabase/radar_timer.sql`
 :clock_sql
 do $$ begin
+ if (select count(*) from cron.job)<>1 or not exists(
+   select from cron.job where jobname='flight-radar-heartbeat' and active
+     and schedule='11,26,41,56 * * * *' and command='select radar_private.wake_radar()'
+ ) then raise exception 'server clock was not rescheduled in place'; end if;
  update radar_private.timer set outcome='scan', dispatched=now(),request_id=123 where singleton;
  insert into net._http_response values (123,502);
  perform radar_private.wake_radar();
@@ -212,6 +223,31 @@ do $$ begin
  perform radar_private.wake_radar();
  if exists(select from radar_private.timer where dispatched is null)
  then raise exception 'started scanner must not be replayed'; end if;
+end $$;
+rollback;
+
+-- A due monitor resumes on the server, without a browser or local scheduler.
+begin;
+do $$
+declare
+  owner_id uuid := gen_random_uuid();
+  ticket_id uuid;
+begin
+  insert into public.profiles(id,status) values(owner_id,'active');
+  insert into public.monitors(id,user_id,filters,status,next_scan_at)
+    values(gen_random_uuid(),owner_id,'{}','active',now()-interval '1 hour');
+  insert into public.scan_runs(started_at,finished_at,status,blocked)
+    values(now()-interval '6 hours',now()-interval '5 hours 59 minutes','blocked',true);
+  update radar_private.timer set ticket=gen_random_uuid(),tick=now() where singleton returning ticket into ticket_id;
+  if public.consume_radar_tick(ticket_id) is distinct from 'idle' then raise exception 'early start'; end if;
+  update public.scan_runs set finished_at=now()-interval '6 hours 2 minutes',
+    started_at=now()-interval '6 hours 3 minutes' where blocked;
+  update radar_private.timer set ticket=gen_random_uuid(),tick=now() where singleton returning ticket into ticket_id;
+  if public.consume_radar_tick(ticket_id) is distinct from 'scan' then raise exception 'missing restart'; end if;
+  if public.reserve_scan_slot() is null then raise exception 'missing server lease'; end if;
+  update public.scan_runs set started_at=now()-interval '6 minutes', status='partial',
+    finished_at=now()-interval '5 minutes' where status='queued';
+  if public.reserve_scan_slot() is not null then raise exception 'second scheduler duplicated the scan'; end if;
 end $$;
 rollback;
 

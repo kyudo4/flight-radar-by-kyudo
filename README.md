@@ -29,9 +29,12 @@ Ulubione są przypisane do konta i dopasowania, nie zmieniają oceny ani reguł 
 Nie są archiwum: po usunięciu dopasowania nie zostaje też jego zakładka.
 Widok instalowany z menu przeglądarki wymaga internetu. Nie przechowuje offline prywatnych cen.
 
-Zapasowy harmonogram Supabase sprawdza co 15 minut, czy istnieje zaległa praca.
+Serwerowy harmonogram Supabase sprawdza zaległą pracę co 15 minut
+(w minutach 11, 26, 41 i 56 każdej godziny), niezależnie od komputera i przeglądarki.
 Po 95 minutach bez skanu zleca ograniczone wznowienie przez radar-clock i GitHub Actions.
-Po blokadzie Google zachowuje 6 godzin przerwy. Zegar nie zastępuje samych maszyn GitHub.
+Po blokadzie Google zachowuje 6 godzin przerwy. Pierwszy kwalifikujący się sygnał po
+przerwie zleca skan. To czas zlecenia, a nie gwarantowana godzina startu na GitHubie.
+Skan z zegara i skan z harmonogramu GitHub korzystają z tej samej rezerwacji w bazie.
 Wymaga wdrożenia funkcji, pg_cron, pg_net i skonfigurowanego GITHUB_ACTIONS_TOKEN.
 Skrypt migracji z INSTALL_RADAR_TIMER=true instaluje jedno nazwane zadanie.
 W razie potrzeby można je zatrzymać przez Supabase Cron (flight-radar-heartbeat).

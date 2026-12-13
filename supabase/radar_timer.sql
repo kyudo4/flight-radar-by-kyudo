@@ -34,4 +34,19 @@ begin
     where singleton;
 end $$;
 revoke all on function radar_private.wake_radar() from public,anon,authenticated;
-select cron.schedule('flight-radar-heartbeat','8,23,38,53 * * * *','select radar_private.wake_radar()');
+-- Reuse the same named job. At :11 and :41 the database can dispatch
+-- before the :17 and :47 GitHub triggers, within the shared 10-minute lease.
+do $$
+declare
+  cadence constant text := '11,26,41,56 * * * *';
+  action_sql constant text := 'select radar_private.wake_radar()';
+  heartbeat_id bigint;
+begin
+  heartbeat_id := cron.schedule('flight-radar-heartbeat',cadence,action_sql);
+  if not exists (
+    select from cron.job where jobid=heartbeat_id and active
+      and schedule=cadence and command=action_sql
+  ) then
+    raise exception 'Flight Radar server heartbeat not active';
+  end if;
+end $$;
