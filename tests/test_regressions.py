@@ -1621,7 +1621,7 @@ class FlightRadarRegressionTests(unittest.TestCase):
         self.assertIn("suggestions.onpointerdown = chooseSuggestion", app)
         self.assertIn("event.preventDefault();", app)
         self.assertIn("Zakres dat: maksymalnie 14 dni.", app)
-        self.assertIn('app.js?v=20261212-9', html)
+        self.assertIn('app.js?v=20261213-1', html)
 
     def test_personal_radar_queries_are_explicitly_scoped_to_current_user(self):
         app = (ROOT / "site" / "app.js").read_text()
@@ -1736,8 +1736,45 @@ class FlightRadarRegressionTests(unittest.TestCase):
              patch.object(scanner, "api", return_value=None) as api_call, \
              patch.object(scanner, "run_reserved_scan") as run_scan:
             scanner.main()
-        api_call.assert_called_once_with("POST", "rpc/reserve_scan_slot", body={})
+        self.assertEqual([c.args for c in api_call.call_args_list],
+                         [("POST", "rpc/reserve_scan_slot"), ("POST", "rpc/google_scan_pause_until")])
         run_scan.assert_not_called()
+
+    def test_google_pause_covers_admin_retry_override_schedule_and_continuation(self):
+        until = "2026-12-13T14:25:45+00:00"
+        for lease, override, full, retry in [
+                ("manual", False, False, True), ("manual", False, True, False),
+                ("manual", False, False, False), ("", True, True, False), ("", False, False, False)]:
+            with self.subTest(lease=lease, override=override, full=full, retry=retry), \
+                    patch.multiple(scanner, SUPABASE_URL="test", SERVICE_KEY="test", TG_TOKEN="test",
+                                   PROCESS_TELEGRAM_ONLY=False, RESERVED_RUN_ID=lease,
+                                   FULL_QUEUE_SCAN=full, OVERRIDE_SCAN_LEASE=override), \
+                    patch.dict(os.environ, {"FAILED_ONLY":str(retry).lower()}), \
+                    patch.object(scanner, "api", side_effect=[until, []] if lease else [None, until]) as api, \
+                    patch.object(scanner, "run_reserved_scan") as run:
+                scanner.main(None if lease else {"standard":10,"first":1})
+                run.assert_not_called()
+                api.assert_any_call("POST", "rpc/google_scan_pause_until", body={})
+                if lease:
+                    close = api.call_args.kwargs
+                    self.assertEqual(close["params"], {"id":"eq.manual", "status":"eq.queued"})
+                    self.assertEqual(close["body"]["status"], "paused")
+                else:
+                    self.assertEqual(api.call_args_list[0].args[1], "rpc/" + (
+                        "force_reserve_scan_slot" if override else "reserve_scan_slot"))
+
+    def test_source_probe_obeys_pause_and_registers_new_block(self):
+        from scripts import diagnose_google_source as probe
+        with patch.object(scanner, "api", return_value="paused"), patch.object(gflights, "fetch_gf") as fetch:
+            probe.main()
+            fetch.assert_not_called()
+        with patch.object(scanner, "api", side_effect=[None, []]) as api, \
+                patch.object(gflights, "fetch_gf", side_effect=gflights.BlockedError("blocked")), \
+                patch.object(google_browser, "_close"):
+            with self.assertRaises(gflights.BlockedError):
+                probe.main()
+            self.assertEqual(api.call_args.args, ("POST","scan_runs"))
+            self.assertTrue(api.call_args.kwargs["body"]["blocked"])
 
     def test_scheduled_scan_uses_legacy_reservation_when_lease_migration_is_missing(self):
         calls = []
@@ -1981,7 +2018,7 @@ class FlightRadarRegressionTests(unittest.TestCase):
 
     def test_frontend_bumps_script_cache_after_markup_change(self):
         html = (ROOT / "site" / "index.html").read_text()
-        self.assertIn('app.js?v=20261212-9', html)
+        self.assertIn('app.js?v=20261213-1', html)
         self.assertIn('styles.css?v=20261212-9', html)
 
     def test_frontend_uses_bounded_owner_scoped_history_rpc(self):

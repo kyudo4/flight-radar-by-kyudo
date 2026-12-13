@@ -40,6 +40,7 @@ window.supabase={createClient(){return {
       then(ok,err){return Promise.resolve({data:data[table],error:null}).then(ok,err)}}; return q;
   },
   async rpc(name,p){
+    if(name==="google_scan_pause_until") return {data:window.pauseUntil||null};
     if(name==="radar_route") return {data:[{cabin:"economy",report:{matched:1,budget:4},priority:true}]};
     if(name==="radar_delivery") return {data:[{match_id:"match",state:"sent",price:1300,delivered:"2026-12-12T10:00:00Z"}]};
     if(name==="radar_recheck" && p.p_match==="match") return {data:"queued"};
@@ -181,6 +182,13 @@ def run():
                 with page.expect_response("https://test.supabase.co/functions/v1/admin-scan"):
                     control.click()
                 assert requests.pop() == {"full_queue_scan":full,"failed_only":failed}
+            page.add_init_script("window.pauseUntil=new Date(Date.now()+3600000).toISOString()")
+            page.reload()
+            page.locator("#adminTab").click()
+            expect(page.locator("#scanPause")).to_contain_text("czas w Polsce")
+            for button in ("scanDueButton","scanErrorsButton","scanFullButton"):
+                expect(page.locator("#"+button)).to_be_disabled()
+            assert not requests
             page.close()
         b.close()
     print("Dashboard: 360/412px + desktop, airport picker, class count, filters and return tickets OK")

@@ -731,7 +731,8 @@ def record_task(task, reports, failed, at):
     # monitor. Never overwrite another generation after an edit.
     rows = [{"id":item, "generation":task["generations"][mid], "report":dict(reports[mid])}
             for item,mid in zip(task["item_ids"],task["monitor_ids"])]
-    api("POST","rpc/finish_radar_task",body={"p_items":rows,"p_failed":failed,"p_at":at.isoformat()+"Z"})
+    return api("POST","rpc/finish_radar_task_and_check_pause",
+               body={"p_items":rows,"p_failed":failed,"p_at":at.isoformat()+"Z"})
 
 
 def continuation_budget(tasks, executed, completed, timed_out, degraded, limits):
@@ -869,6 +870,10 @@ def verified_candidate(flight, task, verification_cache):
             verification_cache[key] = gflights.verify_purchase_links(
                 task["origin"], task["dest"], task["date"],
                 seat=task["cabin"], return_date=task.get("return_date"))
+        except gflights.google_browser.BrowserBlockedError as exc:
+            raise gflights.BlockedError(str(exc)) from exc
+        except gflights.BlockedError:
+            raise
         except Exception as exc:
             # A capacity, CAPTCHA or transient renderer failure is not proof
             # that the candidate is invalid. Propagate it so the queue item is
@@ -1695,6 +1700,7 @@ def run_reserved_scan(remaining=None):
     sent_count = 0
     task_errors = list(sync_errors)
     blocked = False
+    blocked_at = None
     executed_count = 0
     source_errors_in_row, source_error_routes = reset_source_error_streak()
     successful_google_tasks = 0
@@ -1757,6 +1763,7 @@ def run_reserved_scan(remaining=None):
                 task_errors.append(task_error(task, exc))
                 log("Przerwano Google po wykryciu blokady: %s" % task_errors[-1])
                 blocked = True
+                blocked_at = register_google_block("skan monitorów", run["id"])
                 break
             except gflights.SourceCapacityError as exc:
                 task_errors.append("Google [%s]: %s; pozostałe kombinacje zachowano na kolejny skan" % (task_label(task), str(exc)[:180]))
@@ -1825,6 +1832,11 @@ def run_reserved_scan(remaining=None):
                                 if quality(flight,trial) and price < report.get("near",float("inf")):
                                     report.update(near=price,reason=reason)
                             offers_count += added; sent_count += sent
+                        except gflights.BlockedError as exc:
+                            task_errors.append(task_error(task, exc))
+                            blocked = True
+                            blocked_at = register_google_block("weryfikacja oferty", run["id"])
+                            break
                         except Exception as exc:
                             task_errors.append("%s-%s-%s/%s: %s" % (task["origin"], task["dest"], task["date"], monitor["id"], str(exc)[:120]))
                             log("Pominięto ofertę po błędzie zapisu/alertu: %s" % task_errors[-1])
@@ -1833,13 +1845,17 @@ def run_reserved_scan(remaining=None):
                             # the queue item due for the hourly retry instead
                             # of advancing it by the normal six-hour interval.
                             task_failed = True
+                    if blocked:
+                        break
+                if blocked:
+                    break
             finally:
                 # Keep the inter-request throttle active after parse/network
                 # errors too. A malformed Google response must not turn into
                 # a burst of unthrottled requests.
                 if not blocked:
                     time.sleep(REQUEST_DELAY_SECONDS)
-            record_task(task, reports, task_failed, datetime.utcnow())
+            pause_until = record_task(task, reports, task_failed, datetime.utcnow())
             if task_failed:
                 if source_circuit_open(source_errors_in_row, source_error_routes):
                     warning = "Google: seria błędów źródła; nie przerywam kolejki, nieudane pozycje wrócą w cogodzinnym retry"
@@ -1851,6 +1867,12 @@ def run_reserved_scan(remaining=None):
                     # hard Google blocks still use the separate break above.
             else:
                 completed_tasks += 1
+            if pause_until:
+                # Another collector saw a block. Do not start a fresh six hours.
+                task_errors.append("Przerwa po blokadzie Google do %s" % pause_until)
+                log(task_errors[-1])
+                source_degraded = True
+                break
             if executed_count % PROGRESS_UPDATE_EVERY == 0 or executed_count == len(tasks):
                 update_scan_progress(run["id"], executed_count, offers_count,
                                      scan_progress(len(all_tasks), len(tasks), completed_tasks))
@@ -1924,7 +1946,7 @@ def run_reserved_scan(remaining=None):
         deferred_count = max(0, due_count - completed_tasks)
         coverage_percent = round((completed_tasks / due_count) * 100, 2) if due_count else 100.00
         api("PATCH", "scan_runs", body={
-            "finished_at": datetime.utcnow().isoformat() + "Z",
+            "finished_at": blocked_at or datetime.utcnow().isoformat() + "Z",
             "query_count": executed_count,
             "due_count": due_count,
             "due_item_count": due_item_count,
@@ -1969,7 +1991,7 @@ def run_reserved_scan(remaining=None):
     except ScanSourceRun:
         raise
     except Exception as exc:
-        api("PATCH", "scan_runs", body={"finished_at": datetime.utcnow().isoformat() + "Z", "query_count": executed_count, "offer_count": offers_count, **scan_progress(len(all_tasks), len(tasks), completed_tasks), "status": "error", "error": str(exc)[:500]}, params={"id": "eq." + run["id"]})
+        api("PATCH", "scan_runs", body={"finished_at": blocked_at or datetime.utcnow().isoformat() + "Z", "query_count": executed_count, "offer_count": offers_count, **scan_progress(len(all_tasks), len(tasks), completed_tasks), "status": "blocked" if blocked else "error", "blocked": blocked, "error": str(exc)[:500]}, params={"id": "eq." + run["id"]})
         raise
 
 
@@ -2022,6 +2044,27 @@ def missing_scan_lease_rpc(exc):
     ))
 
 
+def google_scan_paused():
+    """Consult the same DB clock as both reservation functions, even on reruns."""
+    until = api("POST", "rpc/google_scan_pause_until", body={})
+    if not until:
+        return False
+    log("Przerwa po blokadzie Google do %s. Nie uruchamiam zapytań." % until)
+    return True
+
+
+def register_google_block(source, run_id=None):
+    """Persist immediately, before RSS/notification work or closing the browser."""
+    at = datetime.now(timezone.utc).isoformat()
+    body = {"status": "blocked", "blocked": True, "finished_at": at,
+            "error": "Google wstrzymał odczyt: " + source}
+    if run_id:
+        api("PATCH", "scan_runs", body=body, params={"id": "eq." + run_id})
+    else:
+        api("POST", "scan_runs", body={**body, "query_count": 1})
+    return at
+
+
 def main(remaining=None):
     global RESERVED_RUN_ID
     if not SUPABASE_URL or not SERVICE_KEY or not TG_TOKEN:
@@ -2032,14 +2075,6 @@ def main(remaining=None):
         log("Odbiór Telegrama jest obsługiwany przez telegram_feedback.py")
         return
     if not RESERVED_RUN_ID:
-        if os.getenv("SCHEDULED_SCAN") == "true":
-            recent = api("GET","scan_runs",params={"select":"status,finished_at",
-                "finished_at":"not.is.null","order":"finished_at.desc","limit":"1"})
-            if recent and recent[0]["status"] == "blocked":
-                blocked_at = datetime.fromisoformat(recent[0]["finished_at"].replace("Z","+00:00"))
-                if datetime.now(timezone.utc)-blocked_at < timedelta(hours=6):
-                    log("Przerwa po blokadzie źródła. Nie uruchamiam zapytań.")
-                    return
         # Scheduled runs must reserve the same database slot as manual runs.
         # GitHub can start two cron jobs close together; the database is the
         # durable source of truth and lets the losing job exit successfully.
@@ -2052,10 +2087,19 @@ def main(remaining=None):
             log("Brak nowej funkcji reserve_scan_slot; używam awaryjnej rezerwacji zgodnej ze starszą bazą")
             reserved = reserve_scan_slot_legacy()
         if not reserved:
-            log("Pominięto przebieg: inny skan już trwa lub został uruchomiony przed chwilą")
+            if not google_scan_paused():
+                log("Pominięto przebieg: inny skan już trwa lub został uruchomiony przed chwilą")
             return
         RESERVED_RUN_ID = str(reserved)
     try:
+        # A manual reservation may predate a block, including a GitHub rerun.
+        # Close only a queued lease, never overwrite a completed blocked run.
+        if google_scan_paused():
+            api("PATCH", "scan_runs", body={
+                "status": "paused", "finished_at": datetime.now(timezone.utc).isoformat(),
+                "error": "Pominięto skan podczas 6-godzinnej przerwy po blokadzie Google.",
+            }, params={"id": "eq." + RESERVED_RUN_ID, "status": "eq.queued"})
+            return
         return run_reserved_scan(remaining) if remaining is not None else run_reserved_scan()
     except BaseException as exc:
         # If startup failed before the normal scan finalizer was installed,

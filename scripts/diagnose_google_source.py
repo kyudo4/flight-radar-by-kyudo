@@ -1,4 +1,4 @@
-"""One production source query, no database writes or Telegram alerts."""
+"""One guarded source query. Record blocks, not offers or Telegram alerts."""
 import sys
 from datetime import date, timedelta
 from pathlib import Path
@@ -6,9 +6,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scanner"))
 import gflights
 import google_browser as browser
+import friends_scanner as radar
 
 
 def main():
+    if radar.google_scan_paused():
+        return
     travel_date = (date.today() + timedelta(days=63)).isoformat()
     try:
         _, flights = gflights.fetch_gf("WAW", "CMB", travel_date, "business")
@@ -18,6 +21,7 @@ def main():
         for flight in flights[:3]:
             print("SOURCE_OFFER", flight["airline_name"], flight["price_pln"], flight["duration_h"], flush=True)
     except gflights.BlockedError:
+        radar.register_google_block("diagnostyka źródła")
         print("SOURCE_BLOCKED: Google zatrzymał odczyt. Nie ponawiam próby.", flush=True)
         raise
     except Exception:

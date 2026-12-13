@@ -84,6 +84,8 @@ jobs:
       - name: Verify live Google source
         if: ${{ inputs.source_probe == true }}
         env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           GOOGLE_RENDERED_FIRST: "true"
         run: python scripts/diagnose_google_source.py
       - name: Run shared scan
@@ -104,7 +106,6 @@ jobs:
           GOOGLE_REQUEST_DELAY_SECONDS: "1.5"
           MAX_SCAN_RUNTIME_SECONDS: "1200"
           ALLOW_SCAN_CONTINUATION: ${{ github.event.schedule == '17 */6 * * *' || github.event.schedule == '47 * * * *' }}
-          SCHEDULED_SCAN: ${{ github.event_name == 'schedule' || inputs.watchdog == true }}
           FAILED_ONLY: ${{ inputs.failed_only == true }}
           WATCHDOG: ${{ inputs.watchdog == true }}
           SCAN_PROGRESS_EVERY: "5"

@@ -343,13 +343,15 @@ def run(catalog_only=False):
     for m in active:
         combos[m["id"]].update(key for _,key in feeder_plan(m["filters"],boards,now))
     to_check = rotated((k for keys in combos.values() for k in keys), MAX_ONWARD, slot)
-    if to_check and radar.api("GET","scan_runs",params={"status":"eq.blocked","select":"id","limit":"1",
-            "finished_at":"gt."+(now-timedelta(hours=6)).isoformat()}):
-        to_check = []
     for key in to_check:
+        if radar.google_scan_paused():
+            break
         try:
             _, onward[key] = gflights.fetch_gf(*key, seat="economy")
-        except (gflights.BlockedError, gflights.SourceCapacityError):
+        except gflights.BlockedError:
+            radar.register_google_block("doloty do czarterów")
+            break
+        except gflights.SourceCapacityError:
             break
         except (OSError, gflights.SourceParseError) as exc:
             print("Nie potwierdzono dolotu %s: %s" % (key[0:2], str(exc)[:100]), flush=True)

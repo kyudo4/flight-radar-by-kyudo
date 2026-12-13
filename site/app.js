@@ -902,7 +902,7 @@
     // Older versions of admin-scan ignore failed_only and force a full scan.
     // Enable selective controls only after the Edge deployment is verified.
     const selective = cfg.selectiveScans === true;
-    $("scanDueButton").disabled = $("scanErrorsButton").disabled = !selective;
+    setScanAccess(false);
     show("scanUpgrade",!selective);
     $("scanDueButton").onclick = () => selective && requestImmediateScan(false);
     $("scanErrorsButton").onclick = () => selective && requestImmediateScan(false,true);
@@ -953,12 +953,42 @@
           <small class="${overdue?"scan-health-warning":""}">${overdue?"Bez skanu ponad 8 h · ":""}Ostatni wynik: ${dateTimeFmt(m.checked)}</small></div>`;
       }).join("")||"Brak aktywnych monitorów"}</section>`;
   }
-  let scanHistoryRows = [];
-  const SCAN_STATUS_LABELS = { queued: "W kolejce", running: "W toku", ok: "OK", partial: "Częściowy", blocked: "Zablokowany", error: "Błąd" };
+  let scanHistoryRows = [], pauseTimer, pauseRequest = 0, scanAllowed = false;
+  const pendingScans = new Set();
+  function setScanAccess(allowed) {
+    scanAllowed = allowed;
+    for (const id of ["scanFullButton", "scanDueButton", "scanErrorsButton"]) {
+      $(id).disabled = !allowed || pendingScans.has(id) || (id !== "scanFullButton" && cfg.selectiveScans !== true);
+    }
+  }
+  async function checkScanPause() {
+    const request = ++pauseRequest;
+    const { data: until, error } = await client.rpc("google_scan_pause_until");
+    if (request !== pauseRequest || profile?.role !== "admin") return false;
+    clearTimeout(pauseTimer);
+    const available = !error && !until;
+    setScanAccess(available);
+    show("scanPause", !available);
+    if (!available) {
+      const end = new Date(until);
+      const valid = !error && Number.isFinite(end.getTime());
+      $("scanPause").textContent = valid
+        ? "Przerwa po blokadzie Google (6 h). Skan można uruchomić od " +
+          end.toLocaleString("pl-PL", {dateStyle:"short", timeStyle:"medium", timeZone:"Europe/Warsaw"}) +
+          " (czas w Polsce). Kolejka jest zachowana."
+        : "Nie udało się sprawdzić przerwy po blokadzie Google. Ponowię sprawdzenie automatycznie.";
+      pauseTimer = setTimeout(() => {
+        if (profile?.role === "admin") checkScanPause();
+      }, valid ? Math.max(10000, Math.min(21601000, end.getTime() - Date.now() + 1000)) : 30000);
+    }
+    return available;
+  }
+  const SCAN_STATUS_LABELS = { queued: "W kolejce", running: "W toku", ok: "OK", partial: "Częściowy", blocked: "Zablokowany", paused: "Pominięty podczas przerwy", error: "Błąd" };
   const scanStatusLabel = value => SCAN_STATUS_LABELS[String(value || "")] || "Nieznany";
   const scanStatusClass = value => value === "ok" ? "active" : value === "running" || value === "queued" ? "pending" : "suspended";
   const scanErrorDetails = value => value ? `<details class="scan-error-details"><summary>Pokaż szczegóły techniczne</summary><div>${esc(value)}</div></details>` : "";
   async function loadScanStatus() {
+    await checkScanPause();
     const fields = "id,started_at,finished_at,query_count,due_count,due_item_count,total_queue_count,selected_count,failed_count,deferred_count,coverage_percent,standard_limit,first_limit,blocked,offer_count,status,error";
     let { data, error } = await client.from("scan_runs").select(fields).order("started_at", { ascending: false }).limit(8);
     if (error && /due_count|coverage_percent|column/i.test(error.message || "")) {
@@ -970,7 +1000,7 @@
     const queue = row => !row.due_count ? "" : ` · pozostało: ${Number(row.deferred_count||0)} · zaplanowano: ${row.selected_count || 0}/${row.due_count || 0} · pozycje kolejki: ${row.due_item_count == null ? "—" : `${row.due_item_count}/${row.total_queue_count || 0}`}`;
     const lastScanTime = latest ? new Date(latest.finished_at || latest.started_at || 0).getTime() : 0;
     const age = (Date.now()-lastScanTime)/60000;
-    const warning = latest?.status === "blocked" ? "Źródło czasowo wstrzymało odczyt. Kolejka jest zachowana." :
+    const warning = latest?.status === "blocked" && scanAllowed ? "Przerwa minęła. Można wznowić skan." :
       latest?.status === "error" ? "Skan zakończył się błędem. Szczegóły poniżej." :
       ["running","queued"].includes(latest?.status) ? (age > 35 ? "Skan nie zakończył się w ciągu 35 minut." : "") :
       age > 480 ? "Od ponad 8 godzin nie zakończono skanu." :
@@ -982,8 +1012,10 @@
   }
   async function requestImmediateScan(fullQueueScan = false,failedOnly = false) {
     const button = $(failedOnly ? "scanErrorsButton" : fullQueueScan ? "scanFullButton" : "scanDueButton"), output = $("scanNowMessage");
+    pendingScans.add(button.id);
     button.disabled = true; output.textContent = failedOnly ? "Ponawianie błędnych pozycji…" : fullQueueScan ? "Uruchamianie pełnej kolejki…" : "Uruchamianie zaległych skanów…"; output.className = "message";
     try {
+      if (!await checkScanPause()) { output.textContent = ""; return; }
       const { data: sessionData, error: sessionError } = await client.auth.getSession();
       if (sessionError || !sessionData.session?.access_token) throw new Error("Sesja administratora wygasła. Odśwież stronę.");
       const response = await fetch(`${cfg.supabaseUrl}/functions/v1/admin-scan`, {
@@ -999,10 +1031,10 @@
     } catch (error) {
       output.textContent = error.message || "Nie udało się uruchomić skanu."; output.className = "message";
     } finally {
-      window.setTimeout(() => { button.disabled = false; }, 4000);
+      window.setTimeout(() => { pendingScans.delete(button.id); setScanAccess(scanAllowed); }, 4000);
     }
   }
-  async function pollScanStatus(runId, requestedAt = Date.now()) { for (let attempt = 0; attempt < 600; attempt++) { await new Promise(resolve => window.setTimeout(resolve, 5000)); const latest = await loadScanStatus(); if (!latest || (runId && latest.id !== runId) || (!runId && new Date(latest.started_at || 0).getTime() < requestedAt - 5000)) continue; if (["ok", "partial", "blocked", "error"].includes(latest.status)) { const output = $("scanNowMessage"); output.textContent = `Skan zakończony: ${scanStatusLabel(latest.status)}. Zapytania: ${latest.query_count || 0}, oferty: ${latest.offer_count || 0}.`; output.className = latest.status === "ok" ? "message good" : "message"; await refreshRadar(); return; } } $("scanNowMessage").textContent = "Skan nadal trwa. Status sprawdzisz w historii skanów."; }
+  async function pollScanStatus(runId, requestedAt = Date.now()) { for (let attempt = 0; attempt < 600; attempt++) { await new Promise(resolve => window.setTimeout(resolve, 5000)); const latest = await loadScanStatus(); if (!latest || (runId && latest.id !== runId) || (!runId && new Date(latest.started_at || 0).getTime() < requestedAt - 5000)) continue; if (["ok", "partial", "blocked", "paused", "error"].includes(latest.status)) { const output = $("scanNowMessage"); output.textContent = `Skan zakończony: ${scanStatusLabel(latest.status)}. Zapytania: ${latest.query_count || 0}, oferty: ${latest.offer_count || 0}.`; output.className = latest.status === "ok" ? "message good" : "message"; await refreshRadar(); return; } } $("scanNowMessage").textContent = "Skan nadal trwa. Status sprawdzisz w historii skanów."; }
   async function copyInviteLink(link, button) {
     let copied = false;
     try {

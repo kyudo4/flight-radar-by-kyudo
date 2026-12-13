@@ -143,6 +143,28 @@ alter table public.user_matches add column if not exists last_notified_price int
 alter table public.flight_offers add column departure text, alter column id set default gen_random_uuid();
 create unique index flight_offer_test_identity on public.flight_offers(fingerprint);
 \ir ../supabase/migrations/20261213000100_batch_fares.sql
+alter table public.scan_runs add column blocked boolean default false,
+  add column query_count integer default 0, add column error text;
+\ir ../supabase/migrations/20261213000200_google_scan_pause.sql
+begin;
+do $$
+begin
+  insert into public.scan_runs(started_at,finished_at,status,blocked) values
+    (now()-interval '6 hours',now()-interval '5 hours 59 minutes 59 seconds','blocked',true),
+    (now()-interval '2 hours',now()-interval '2 hours','error',false);
+  if public.google_scan_pause_until() is distinct from now()+interval '1 second'
+    then raise exception 'newer error hid a block'; end if;
+  if public.finish_radar_task_and_check_pause('[]',false,now()) is distinct from now()+interval '1 second'
+    then raise exception 'active job missed a concurrent block'; end if;
+  if public.reserve_scan_slot() is not null or public.force_reserve_scan_slot() is not null
+    then raise exception 'reservation during pause'; end if;
+  if exists(select from public.scan_runs where status='queued')
+    then raise exception 'unexpected queue entry'; end if;
+  update public.scan_runs set finished_at=now()-interval '6 hours' where blocked;
+  if public.google_scan_pause_until() is not null or public.reserve_scan_slot() is null
+    then raise exception 'six hour boundary'; end if;
+end $$;
+rollback;
 begin;
 do $$
 declare
@@ -274,7 +296,7 @@ begin
  select id into strict q from public.monitor_scan_items where monitor_id=m;
  if public.finish_radar_task(jsonb_build_array(jsonb_build_object('id',q,'generation',1,'report','{}'::jsonb)),false,now())<>0
  then raise exception 'old task overwrote edited monitor'; end if;
- perform public.finish_radar_task(jsonb_build_array(jsonb_build_object('id',q,'generation',0,'report','{"budget":4}'::jsonb)),false,now());
+ perform public.finish_radar_task_and_check_pause(jsonb_build_array(jsonb_build_object('id',q,'generation',0,'report','{"budget":4}'::jsonb)),false,now());
  if (public.get_monitor_scan_progress(m)->>'budget')::int is distinct from 4
  then raise exception 'missing report'; end if;
  update public.monitor_scan_items set queue_generation=1 where id=q;
