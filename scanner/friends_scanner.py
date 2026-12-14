@@ -362,8 +362,12 @@ def _scan_item_exists(item):
     return bool(api("GET", "monitor_scan_items", params=params))
 
 
-class ScanBlockedRun(RuntimeError):
-    """Służy do oznaczenia blokady Google jako failed w GitHub Actions."""
+def report_controlled_pause():
+    """Only call after persisting the Google block and preserving the queue."""
+    print("::warning title=Google Flights::Przerwa 6 h po blokadzie. Kolejka zachowana.", flush=True)
+    if os.getenv("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            print("google_paused=true", file=output)
 
 
 class ScanSourceRun(RuntimeError):
@@ -425,6 +429,19 @@ def fetch_scan_queue_summary():
         return {}
 
 
+def rss_retry_state():
+    # Keep only per-source deadlines in the existing run record; no new table.
+    try:
+        rows = api("GET", "scan_runs", params={
+            "select":"sources", "sources->rss_retry":"not.is.null",
+            "finished_at":"not.is.null", "order":"finished_at.desc", "limit":"1",
+        })
+        return (rows[0]["sources"].get("rss_retry") or {}) if rows else {}
+    except Exception as exc:
+        log("Historia RSS niedostępna (%s)" % type(exc).__name__)
+        return {}
+
+
 def fetch_all_rows(path, params, page_size=1000):
     """Read every PostgREST page so history-dependent rules stay durable."""
     result = []
@@ -444,7 +461,7 @@ RECOVERY_LIMITS = ((4, 1), (8, 2), (16, 3), (32, 5), (64, 10), (120, 18),
 
 
 def recovery_stage(recent):
-    """Two complete Google batches at the same stage earn the next step."""
+    """Require two completed batches. Tolerate isolated source errors only."""
     if not recent:
         return 0
     latest = recent[0]
@@ -455,14 +472,22 @@ def recovery_stage(recent):
         return 0
     if stage == len(RECOVERY_LIMITS):
         return stage
+    attempted = failures = affected = 0
     for row in recent[:2]:
         source = row.get("sources") or {}
+        failed = row.get("failed_count")
+        count = row.get("query_count")
         if (row.get("blocked") or row.get("status") not in {"ok", "partial"}
-                or source.get("recovery_stage") != stage or source.get("google") != "ok"
-                or not row.get("query_count") or row["query_count"] != row.get("selected_count")
-                or row.get("failed_count") != 0):
+                or source.get("recovery_stage") != stage or source.get("degraded")
+                or not count or count != row.get("selected_count")
+                or failed is None or failed != source.get("google_errors", 0)
+                or source.get("google") != ("partial" if failed else "ok")
+                or failed * 5 > count):
             return stage
-    return stage + 1 if len(recent) >= 2 else stage
+        attempted += count
+        failures += failed
+        affected += int(failed > 0)
+    return stage + 1 if len(recent) >= 2 and affected < 2 and failures * 10 <= attempted else stage
 
 
 def adaptive_query_limits():
@@ -583,7 +608,7 @@ def _queue_item_priority(item):
             item.get("id") or "")
 
 
-def _select_fair_bucket(items, max_count, allowed_cabins):
+def _rotate_bucket(items, max_count, allowed_cabins):
     """Wybiera unikalne zapytania rotacyjnie po klasie i monitorze.
 
     Rotacja po klasie jest dynamiczna: gdy w kolejce występują Economy i
@@ -660,6 +685,60 @@ def _select_fair_bucket(items, max_count, allowed_cabins):
             break
 
     return [item for key in selected_keys for item in by_key[key]]
+
+
+def _select_fair_bucket(items, max_count, allowed_cabins):
+    """Reserve turns for first reads, good fares, old refreshes and retries.
+
+    Rank the shared query once but keep every matching monitor attached.
+    """
+    if max_count <= 0:
+        return []
+    def key(row):
+        return (row["origin"], row["destination"], row["travel_date"],
+                row.get("return_date"), row["cabin"].lower().replace("_", "-"))
+
+    groups = defaultdict(list)
+    first_reads = {}
+    for row in items:
+        identity = key(row)
+        if identity[-1] not in allowed_cabins:
+            continue
+        groups[identity].append(row)
+        if row.get("_first_read") and not (row.get("last_report") or {}).get("failed"):
+            mid = row["monitor_id"]
+            if mid not in first_reads or _queue_item_priority(row) < _queue_item_priority(first_reads[mid]):
+                first_reads[mid] = row
+    preferred = {key(row) for row in first_reads.values()}
+    pools = defaultdict(list)
+    for identity, rows in groups.items():
+        good = [row for row in rows if not (row.get("last_report") or {}).get("failed")]
+        if identity in preferred or any(row.get("recheck_at") for row in rows):
+            pool = "priority"
+        elif not good:
+            pool = "retry"
+        elif any(not row.get("last_scanned_at") for row in good):
+            pool = "new"
+        elif any((row.get("last_report") or {}).get("deal") for row in good):
+            pool = "deal"
+        else:
+            pool = "refresh"
+        pools[pool].extend(rows)
+    ordered = {}
+    for name, rows in pools.items():
+        selected = _rotate_bucket(rows, max_count, allowed_cabins)
+        ordered[name] = list(reversed(dict.fromkeys(key(row) for row in selected)))
+    # Priority first, then 7/10 for new combinations. Unused slots spill over.
+    cycle = ("new","new","deal","new","new","retry","new","refresh","new","new")
+    result = []
+    for i in range(max_count):
+        for name in ("priority", cycle[i % len(cycle)], "new", "deal", "refresh", "retry"):
+            if ordered.get(name):
+                result.extend(groups[ordered[name].pop()])
+                break
+        else:
+            break
+    return result
 
 
 def select_scan_items(due_items, max_standard=MAX_STANDARD, max_first=MAX_FIRST):
@@ -1649,7 +1728,9 @@ def run_reserved_scan(remaining=None):
         try:
             sync_monitor_scan_items(monitor)
             monitor["_reconciled_offer_ids"] = reconcile_existing_monitor_matches(monitor)
-            refresh_monitor_status(monitor["id"])
+            state = refresh_monitor_status(monitor["id"])
+            if isinstance(state, dict):
+                monitor["last_scanned_at"] = state.get("last_scanned_at")
         except Exception as exc:
             error = "Kolejka monitora %s: %s" % (monitor["id"], str(exc)[:160])
             sync_errors.append(error)
@@ -1669,7 +1750,9 @@ def run_reserved_scan(remaining=None):
     total_queue_count = int(queue_summary.get("total_queue_count") or due_item_count)
     active_by_id = {m["id"]: m for m in active}
     for item in all_due_items:
-        item["user_id"] = active_by_id[item["monitor_id"]]["user_id"]
+        owner = active_by_id[item["monitor_id"]]
+        item["user_id"] = owner["user_id"]
+        item["_first_read"] = not owner.get("last_scanned_at") and not item.get("last_scanned_at")
     if os.getenv("WATCHDOG") == "true":
         limits = {"standard":min(400,limits["standard"]), "first":min(30,limits["first"])}
     if remaining is not None:
@@ -1826,6 +1909,9 @@ def run_reserved_scan(remaining=None):
                             report = reports[monitor["id"]]
                             report[reason] += 1
                             price = flight.get("price_pln")
+                            budget = monitor["filters"].get("budget_pln")
+                            if added and price and budget and price <= 0.9 * float(budget):
+                                report["deal"] = 1
                             if reason in {"budget","duration","stops"} and price and price > 0:
                                 # A suggestion should require relaxing only ONE criterion.
                                 trial = dict(monitor["filters"])
@@ -1862,7 +1948,7 @@ def run_reserved_scan(remaining=None):
             pause_until = record_task(task, reports, task_failed, datetime.utcnow())
             if task_failed:
                 if source_circuit_open(source_errors_in_row, source_error_routes):
-                    warning = "Google: seria błędów źródła; nie przerywam kolejki, nieudane pozycje wrócą w cogodzinnym retry"
+                    warning = "Google: seria błędów źródła; nieudane pozycje odłożono na 1–12 h"
                     if warning not in task_errors:
                         task_errors.append(warning)
                     source_degraded = True
@@ -1885,8 +1971,12 @@ def run_reserved_scan(remaining=None):
         # RSS nie zużywa limitu zapytań Google, ale przechodzi ten sam filtr
         # dat, klasy, trasy i osobnych reguł Telegrama.
         rss_active = [m for m in active if trip_type(m.get("filters") or {}) == "one_way"]
-        rss_candidates = rss.candidates([] if os.getenv("FAILED_ONLY") == "true" else rss_active)
+        feed_retries = rss_retry_state()
+        rss_candidates = rss.candidates([] if os.getenv("FAILED_ONLY") == "true" else rss_active,
+                                        retries=feed_retries)
         for source_name, source_state in rss.FEED_STATUS.items():
+            if source_state.get("waiting"):
+                continue
             if not source_state.get("ok"):
                 task_errors.append("RSS-%s: źródło niedostępne: %s" % (source_name, source_state.get("error") or "nieznany błąd"))
                 log("RSS nie odpowiada: %s" % task_errors[-1])
@@ -1962,9 +2052,13 @@ def run_reserved_scan(remaining=None):
             "offer_count": offers_count,
             "sources": {"watchdog": os.getenv("WATCHDOG") == "true",
                         "recovery_stage": stage,
+                        "google_errors": failed_google_tasks,
+                        "degraded": source_degraded or source_capacity_reached or runtime_limit_reached,
                         "google": "blocked" if blocked else "error" if source_unavailable else
                         "partial" if failed_google_tasks or source_capacity_reached else "ok" if successful_google_tasks else "idle",
-                        "rss": {name:bool(value.get("ok")) for name,value in rss.FEED_STATUS.items()},
+                        "rss": {name:bool(value.get("ok")) for name,value in rss.FEED_STATUS.items()
+                                if not value.get("waiting")},
+                        "rss_retry": feed_retries,
                         "at":datetime.now(timezone.utc).isoformat()},
             "status": final_status,
             "blocked": blocked,
@@ -1979,7 +2073,8 @@ def run_reserved_scan(remaining=None):
             executed_count, selected_count, successful_google_tasks, failed_google_tasks, deferred_count, coverage_percent))
         log("Oferty: %d, alerty Telegram dodane do kolejki: %d" % (offers_count, sent_count))
         if blocked:
-            raise ScanBlockedRun("Google wstrzymał odczyt. Przerwa 6 h; wznowienie od małej partii.")
+            report_controlled_pause()
+            return None
         if source_unavailable:
             raise ScanSourceRun("Google zmienił lub zwrócił uszkodzoną strukturę danych; skan został bezpiecznie zatrzymany")
         if final_status == "partial":
@@ -1993,8 +2088,6 @@ def run_reserved_scan(remaining=None):
             return None
         return continuation_budget(attempted, executed_count, completed_tasks, runtime_limit_reached,
                                    source_degraded or source_capacity_reached or bool(sync_errors), limits)
-    except ScanBlockedRun:
-        raise
     except ScanSourceRun:
         raise
     except Exception as exc:

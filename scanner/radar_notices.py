@@ -8,6 +8,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 from telegram_delivery import api, telegram
 
@@ -104,7 +105,13 @@ def check_health(last,now):
     if status in {"running","queued"} and age < timedelta(minutes=35):
         return None,None,False
     if status=="blocked":
-        return "blocked","Google wstrzymał odczyt. Kolejka zachowana, brak automatycznego przyspieszania.",False
+        until = instant(last.get("finished_at") or last["started_at"]) + timedelta(hours=6)
+        if now < until:
+            local = until.astimezone(ZoneInfo("Europe/Warsaw")).strftime("%d.%m, %H:%M:%S")
+            return "blocked",f"Google wstrzymał odczyt. Przerwa do {local} (czas w Polsce). Kolejka zachowana, wznowienie automatyczne.",False
+        if now - until < timedelta(minutes=30):
+            return None,None,False
+        return "late","Przerwa po blokadzie minęła, ale skan nie ruszył.",True
     if status=="error":
         return "error","Skan zakończył się błędem. Sprawdź szczegóły w panelu administratora.",False
     if status in {"running","queued"}:

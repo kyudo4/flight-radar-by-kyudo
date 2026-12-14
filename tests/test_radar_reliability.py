@@ -8,11 +8,68 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scanner"))
 import friends_scanner as scanner
 import radar_notices as notices
+import rss
 import telegram_delivery as delivery
 
 
 class RadarTests(unittest.TestCase):
     now = datetime(2026, 12, 12, tzinfo=timezone.utc)
+
+    def test_priority_and_mixed_queue_preserve_shared_queries(self):
+        base = dict(origin="WAW",destination="BKK",cabin="economy",monitor_id="old",
+                    last_scanned_at=None)
+        new = [dict(base,id=str(i),travel_date=f"2027-01-{i:02d}") for i in range(1,21)]
+        priority = dict(base,monitor_id="edited",id="p",travel_date="2027-02-01",_first_read=True)
+        shared = dict(priority,id="s",monitor_id="shared",_first_read=False,last_scanned_at="2026-12-01")
+        failed = dict(base,id="f",travel_date="2027-02-02",last_report={"failed":1})
+        refresh = dict(base,id="r",travel_date="2027-02-03",last_scanned_at="2026-12-02")
+        deal = dict(refresh,id="d",travel_date="2027-02-04",last_report={"deal":1})
+        rows = [failed,refresh,deal,shared,*new,priority]
+        self.assertEqual({x["id"] for x in scanner.select_scan_items(rows,1,0)},{"p","s"})
+        selected = scanner.select_scan_items(rows,10,0)
+        self.assertEqual(len(selected),11)
+        self.assertTrue({"p","s","d","f","r"}.issubset({r["id"] for r in selected}))
+        self.assertEqual(len({x["travel_date"] for x in selected}),10)
+        self.assertEqual(scanner.select_scan_items([failed,*new],1,0),[new[0]])
+
+    def test_one_isolated_read_failure_is_not_a_block_or_database_failure(self):
+        clean = dict(status="partial",sources={"google":"ok","recovery_stage":1},
+                     failed_count=0,query_count=10,selected_count=10)
+        failed = dict(clean,failed_count=1,sources={"google":"partial","recovery_stage":1,"google_errors":1})
+        self.assertEqual(scanner.recovery_stage([clean,failed]),2)
+        self.assertEqual(scanner.recovery_stage([failed,failed]),1)
+        self.assertEqual(scanner.recovery_stage([dict(clean,failed_count=1),clean]),1)
+        self.assertEqual(scanner.recovery_stage([dict(failed,blocked=True),clean]),0)
+        self.assertEqual(scanner.recovery_stage([dict(failed,query_count=8),clean]),1)
+
+    def test_rss_failed_feed_waits_without_hiding_healthy_feed(self):
+        retries = {}
+        def fake(feed):
+            name=feed["name"]
+            ok=name=="healthy"
+            rss.FEED_STATUS[name]={"ok":ok}
+            return [name] if ok else []
+        with patch.object(rss,"FEEDS",[{"name":"broken"},{"name":"healthy"}]), \
+                patch.object(rss,"items",side_effect=fake) as read, patch.dict(rss.FEED_STATUS,clear=True):
+            self.assertEqual(list(rss.read_feeds(retries,self.now)),["healthy"])
+            self.assertEqual(retries["broken"]["streak"],1)
+            self.assertEqual(list(rss.read_feeds(retries,self.now+timedelta(minutes=55))),["healthy"])
+            self.assertTrue(rss.FEED_STATUS["broken"]["waiting"])
+            self.assertEqual(read.call_count,3)
+            self.assertEqual(list(rss.read_feeds(retries,self.now+timedelta(hours=1))),["healthy"])
+            self.assertEqual(retries["broken"]["until"],int(self.now.timestamp())+10800)
+
+    def test_pause_is_annotated_and_admin_gets_local_deadline(self):
+        from unittest.mock import mock_open
+        out=mock_open()
+        with patch.dict(scanner.os.environ,{"GITHUB_OUTPUT":"mock"}),patch("builtins.open",out),patch("builtins.print") as emit:
+            scanner.report_controlled_pause()
+        self.assertIn("::warning",emit.call_args_list[0].args[0])
+        self.assertEqual(emit.call_args_list[1].args[0],"google_paused=true")
+        status,detail,recover=notices.check_health({"status":"blocked","finished_at":self.now.isoformat()},self.now)
+        self.assertEqual(status,"blocked")
+        self.assertIn("07:00:00",detail)
+        self.assertFalse(recover)
 
     def test_timer_updates_satisfy_supabase_safe_updates(self):
         root = Path(__file__).resolve().parents[1] / "supabase"

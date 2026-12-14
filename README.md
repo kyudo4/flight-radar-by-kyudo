@@ -241,9 +241,20 @@ pozycje, a „Skanuj z większym limitem” poza okresem wznowienia ma limit 100
 Po pierwszym 403/409/429/503, CAPTCHA albo nieobsługiwanym ekranie zgody odczyt
 zatrzymuje się na 6 godzin. Skan monitorów zaczyna ponownie od maksymalnie 4 kombinacji
 standardowych i 1 First. To kombinacje tras, dat i klas, nie liczba pobrań stron.
-Dwie kolejne niepuste partie na tym samym etapie, z poprawnym odczytem i zapisaniem
-wszystkich wybranych pozycji, podnoszą limit o jeden etap (patrz `RECOVERY_LIMITS`).
+Dwie kolejne pełne partie na tym samym etapie pozwalają zwiększyć limit o jeden etap
+(patrz `RECOVERY_LIMITS`). Co najmniej jedna musi być bez błędów Google. W drugiej
+dopuszczamy do 20% błędów odczytu pojedynczych kombinacji, łącznie do 10% obu partii.
+Blokada, seria błędów źródła, niepełny zapis lub limit czasu nie pozwalają na awans.
 Dotyczy to także ręcznych uruchomień. Etap zapisuje się w `scan_runs.sources.recovery_stage`.
+
+Najpierw wybierane są wymuszone sprawdzenia i pierwszy odczyt nowego lub zmienionego
+monitora. W cyklu dziesięciu miejsc planujemy siedem nowych kombinacji, odświeżenie
+okazji, ponowienie i zwykłe odświeżenie. Wolne miejsca przejmują inne grupy.
+Oferty co najmniej 10% poniżej budżetu wracają do kolejki po 3 h, brak dopasowania
+ponad 60 dni przed wylotem po 12 h, pozostałe poprawne odczyty po 6 h.
+Są to najwcześniejsze terminy, nie gwarantowane godziny wykonania. Panel administratora
+szacuje czas obsługi bieżących zaległości na podstawie wykonanej pracy z ostatnich
+24 godzin, łącznie z przerwami, bez uwzględnienia przyszłych zadań.
 
 Po zmianie filtrów monitor zapisuje moment rozpoczęcia nowego zakresu. Oferty znalezione
 po tej zmianie nie są odrzucane tylko dlatego, że na tej samej trasie i linii istniała
@@ -256,7 +267,11 @@ Opóźnienie między zapytaniami pozostaje włączone. Wartości można zmienić
 Odpowiedź Google `409` jest traktowana jak blokada już przy pierwszym żądaniu.
 Przejściowy błąd lekkiego parsera pojedynczej trasy dostaje jedną dodatkową próbę.
 Po wyczerpaniu prób samej przeglądarki skaner nie uruchamia już drugiej serii, a pozycja
-wraca do cogodzinnego retry. Jeżeli część tras przejdzie, przebieg kończy się
+wraca do kolejki po 1, 3, 6 lub 12 h zależnie od liczby kolejnych błędów.
+Udany odczyt zeruje licznik. Każdy kanał RSS ma osobną przerwę 1, 2, 4 lub 8 h.
+Zapisana blokada Google oznacza ostrzeżenie w Actions, nie awarię. Całkowity
+brak poprawnych odczytów z powodu błędu parsera nadal zgłasza awarię.
+Jeżeli część tras przejdzie, przebieg kończy się
 statusem `partial`, zapisuje pokrycie kolejki, liczbę błędów i liczbę odłożonych pozycji
 oraz kończy workflow poprawnie, ponieważ pozostałe pozycje są bezpiecznie zachowane
 do cogodzinnej próby naprawczej. Historia zapisuje trasę, datę powrotu i klasę,

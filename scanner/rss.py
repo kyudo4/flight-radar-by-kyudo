@@ -5,6 +5,7 @@ import re
 import unicodedata
 import urllib.request
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -67,7 +68,7 @@ def items(feed):
     name = feed.get("name", "RSS")
     try:
         req = urllib.request.Request(feed["url"], headers={"User-Agent": "FlightRadarByKyudo/2.0"})
-        with urllib.request.urlopen(req, timeout=20) as response:
+        with urllib.request.urlopen(req, timeout=10) as response:
             root = ET.fromstring(response.read())
         result = []
         for node in root.iter("item"):
@@ -199,50 +200,72 @@ def premium_price(text):
     return value if distance <= 120 else None
 
 
-def candidates(monitors):
+def read_feeds(retries, now):
+    """Keep independent cooldowns across runs. Only fetch sources due now."""
+    ready = []
+    for feed in FEEDS:
+        name = feed["name"]
+        wait = retries.get(name, {})
+        if wait.get("until", 0) > now.timestamp():
+            FEED_STATUS[name] = {"ok":False, "waiting":True, "count":0}
+        else:
+            ready.append(feed)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for feed, records in zip(ready, pool.map(items, ready)):
+            name = feed["name"]
+            status = FEED_STATUS.get(name, {})
+            if status.get("ok", True):
+                retries.pop(name, None)
+            else:
+                streak = min(4, int(retries.get(name, {}).get("streak", 0)) + 1)
+                delay = (1, 2, 4, 8)[streak - 1]
+                retries[name] = {"streak":streak, "until":int(now.timestamp()) + 3600 * delay}
+            yield from records
+
+
+def candidates(monitors, retries=None):
     FEED_STATUS.clear()
     out = []
     origin_pool = sorted({str(code).upper() for monitor in monitors for code in (monitor.get("filters") or {}).get("origins", [])})
     destination_pool = sorted({str(code).upper() for monitor in monitors for code in (monitor.get("filters") or {}).get("destinations", [])})
     if not origin_pool or not destination_pool:
         return out
-    for feed in FEEDS:
-        for item in items(feed):
-            text = (item["title"] + " " + item["description"]).lower()
-            if not re.search(r"business|first|premium fare|lie[- ]flat", text):
+    for item in read_feeds(retries if retries is not None else {}, datetime.now(timezone.utc)):
+        text = (item["title"] + " " + item["description"]).lower()
+        if not re.search(r"business|first|premium fare|lie[- ]flat", text):
+            continue
+        if re.search(r"miles|points|award ticket|loyalty points|mile redemption", text):
+            continue
+        destinations = [code for code in destination_pool if airport_mentioned(text, code)]
+        origins = [code for code in origin_pool if airport_mentioned(text, code)]
+        if not destinations or not origins:
+            continue
+        cabin = "FIRST" if re.search(r"first class|first fare", text) else "BUSINESS"
+        carrier = next((code for name, code in AIRLINES.items() if name in text), "")
+        amount = premium_price(text)
+        if not amount:
+            continue
+        tags = []
+        if re.search(r"error fare|error price", text): tags.append("Error Fare")
+        if re.search(r"mistake fare|mistake price", text): tags.append("Mistake Fare")
+        if re.search(r"flash sale|limited time|ends soon", text): tags.append("Flash Sale")
+        if re.search(r"promo code|coupon|discount code", text): tags.append("Promo Code")
+        if re.search(r"companion", text): tags.append("Companion Fare")
+        if re.search(r"upgrade offer|upgrade available|upgrade deal", text): tags.append("Upgrade Offer")
+        duration = duration_hours(text)
+        stops = stops_count(text)
+        for monitor in monitors:
+            filters = monitor.get("filters") or {}
+            allowed_cabins = filters.get("cabins") if isinstance(filters.get("cabins"), list) else [filters.get("cabin", cabin)]
+            if cabin not in {str(value).upper() for value in allowed_cabins}:
                 continue
-            if re.search(r"miles|points|award ticket|loyalty points|mile redemption", text):
+            if not set(origins) & set(filters.get("origins", [])) or not set(destinations) & set(filters.get("destinations", [])):
                 continue
-            destinations = [code for code in destination_pool if airport_mentioned(text, code)]
-            origins = [code for code in origin_pool if airport_mentioned(text, code)]
-            if not destinations or not origins:
+            dates = dates_in_range(text, filters)
+            if not dates:
                 continue
-            cabin = "FIRST" if re.search(r"first class|first fare", text) else "BUSINESS"
-            carrier = next((code for name, code in AIRLINES.items() if name in text), "")
-            amount = premium_price(text)
-            if not amount:
-                continue
-            tags = []
-            if re.search(r"error fare|error price", text): tags.append("Error Fare")
-            if re.search(r"mistake fare|mistake price", text): tags.append("Mistake Fare")
-            if re.search(r"flash sale|limited time|ends soon", text): tags.append("Flash Sale")
-            if re.search(r"promo code|coupon|discount code", text): tags.append("Promo Code")
-            if re.search(r"companion", text): tags.append("Companion Fare")
-            if re.search(r"upgrade offer|upgrade available|upgrade deal", text): tags.append("Upgrade Offer")
-            duration = duration_hours(text)
-            stops = stops_count(text)
-            for monitor in monitors:
-                filters = monitor.get("filters") or {}
-                allowed_cabins = filters.get("cabins") if isinstance(filters.get("cabins"), list) else [filters.get("cabin", cabin)]
-                if cabin not in {str(value).upper() for value in allowed_cabins}:
-                    continue
-                if not set(origins) & set(filters.get("origins", [])) or not set(destinations) & set(filters.get("destinations", [])):
-                    continue
-                dates = dates_in_range(text, filters)
-                if not dates:
-                    continue
-                for origin in sorted(set(origins) & set(filters.get("origins", []))):
-                    for dest in sorted(set(destinations) & set(filters.get("destinations", []))):
-                        for travel_date in dates:
-                            out.append((monitor, {"airline": carrier, "airline_name": next((name.title() for name, code in AIRLINES.items() if code == carrier), ""), "price_pln": amount, "duration_h": duration, "stops": stops, "departure": "", "link": item["link"], "source": item["source"], "tags": tags + ["Do potwierdzenia"], "title": item["title"], "cabin": cabin, "purchase_link_verified": False}, origin, dest, travel_date))
+            for origin in sorted(set(origins) & set(filters.get("origins", []))):
+                for dest in sorted(set(destinations) & set(filters.get("destinations", []))):
+                    for travel_date in dates:
+                        out.append((monitor, {"airline": carrier, "airline_name": next((name.title() for name, code in AIRLINES.items() if code == carrier), ""), "price_pln": amount, "duration_h": duration, "stops": stops, "departure": "", "link": item["link"], "source": item["source"], "tags": tags + ["Do potwierdzenia"], "title": item["title"], "cabin": cabin, "purchase_link_verified": False}, origin, dest, travel_date))
     return out

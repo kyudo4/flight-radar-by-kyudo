@@ -912,15 +912,17 @@
   }
   function renderAdminHealth(users, stats, scans) {
     if (!stats?.rows) { $("adminHealth").textContent="Brak szczegółów monitorów."; return; }
-    const last = scans.find(s=>s.finished_at);
-    const good = scans.filter(s=>["ok","partial"].includes(s.status) && s.finished_at && s.due_count>s.deferred_count);
-    const completed = good.reduce((n,s)=>n+s.due_count-s.deferred_count,0);
-    const minutes = good.reduce((n,s)=>n+(Date.parse(s.finished_at)-Date.parse(s.started_at))/60000,0);
-    const eta = !last || last.deferred_count==null || !completed || last.status==="blocked" || last.status==="error" ? "brak danych" :
-      Math.ceil(last.deferred_count*minutes/completed)+" min pracy skanera (bez przerw i nowych zadań)";
+    const completed = Number(stats.completed_24h);
+    const pending = Number(stats.due_unique);
+    const rate = completed / 24;
+    const hours = Math.ceil(pending / rate);
+    const eta = pending === 0 ? "brak zaległości" : !scanAllowed || !Number.isFinite(hours) || hours <= 0 ||
+      scans[0]?.status==="error" ? "brak prognozy" : hours < 48 ? "ok. "+hours+" godz." : "ok. "+Math.ceil(hours/24)+" dni";
     const src = stats.sources || {}, timer=stats.timer || {};
     const sourceLabel = {ok:"działa",running:"trwa odczyt",error:"błąd",blocked:"blokada",partial:"częściowo",idle:"brak zapytań"};
     const feeds = Object.entries(src.rss||{}).map(([name,ok])=>esc(name)+": "+(ok?"OK":"błąd")).join(" · ");
+    const retries = Object.entries(src.rss_retry||{}).map(([name,state])=>esc(name)+": "+
+      (state.until*1000>Date.now() ? "najwcześniej "+dateTimeFmt(state.until*1000) : "przy kolejnym skanie")).join(" · ");
     const late = !timer.tick || (timer.waiting && Date.now()-Date.parse(timer.tick)>180000) || Date.now()-Date.parse(timer.tick)>25*60000;
     const active=new Set(stats.rows.map(m=>m.user_id));
     const withOffers=new Set(stats.rows.filter(m=>m.found>0).map(m=>m.user_id));
@@ -929,7 +931,7 @@
     const failures={};
     for(const run of stats.source_history||[]) {
       if(["blocked","partial","error"].includes(run.google)) failures["Google Flights"]=(failures["Google Flights"]||0)+1;
-      for(const [name,ok] of Object.entries(run.rss||{})) if(!ok) failures[name]=(failures[name]||0)+1;
+      for(const [name,ok] of Object.entries(run.rss||{})) if(ok===false) failures[name]=(failures[name]||0)+1;
     }
     const issues=Object.entries(failures).map(([k,v])=>esc(k)+": "+v).join(" · ");
     const startDelayed=timer.last_scan_request && !timer.scan_start && Date.now()-Date.parse(timer.last_scan_request)>15*60000;
@@ -939,17 +941,27 @@
       <div class="radar-metrics">
         <div><strong>${withOffers.size}/${active.size}</strong>osób z ofertami</div>
         <div><strong>${incomplete}/${stats.rows.length}</strong>monitorów bez pełnego pokrycia w 24 h</div>
-        <div><strong>${waiting}</strong>oczekujących kombinacji</div>
+        <div><strong>${Number.isFinite(pending)?pending:waiting}</strong>${Number.isFinite(pending)?"unikalnych zapytań w kolejce":"oczekujących pozycji monitorów"}</div>
       </div>
+      <div class="radar-metrics">
+        <div><strong>${Number.isFinite(completed)?completed:"—"}</strong>sprawdzonych kombinacji w 24 h</div>
+        <div><strong>${Number.isFinite(rate)?rate.toLocaleString("pl-PL",{maximumFractionDigits:2}):"—"}</strong>zapytań na godzinę z przerwami</div>
+        <div><strong>${eta}</strong>na obecną kolejkę</div>
+      </div>
+      <p class="muted">Szacunek przy tempie z ostatnich 24 h, bez nowych zadań i odświeżeń. Jedno zapytanie może obsłużyć kilka monitorów.</p>
       ${stats.source_history?.length?`<p>Problemy w ostatnich skanach (${stats.source_history.length}): ${issues||"brak"}</p>`:""}
       <p>Google Flights: ${sourceLabel[src.google]||"brak danych"} · ${dateTimeFmt(src.at)}<br>
       Rainbow: ${Date.now()-Date.parse(stats.charters)>43200000?"nieaktualne · ":""}${dateTimeFmt(stats.charters)}<br>RSS: ${feeds||"brak danych"}</p>
-      <p>Szacowany czas pozostałej pracy: ${eta}</p><h3>Monitory · ostatnie 24 h</h3>
+      ${retries?`<p>Powtórki RSS: ${retries}</p>`:""}<h3>Monitory · ostatnie 24 h</h3>
       ${stats.rows.map(m=>{
         const u=users.find(u=>u.id===m.user_id);
         const overdue=Date.now()-Date.parse(m.checked||m.created_at)>8*3600000;
+        const pct = m.total ? (100*m.recent/m.total).toLocaleString("pl-PL",{maximumFractionDigits:2})+"%" : "brak kombinacji";
         return `<div class="health-row"><strong>${esc(u?.display_name || u?.email || "Użytkownik")} · ${esc(m.name)}</strong>
-          <span>Sprawdzono ${Number(m.recent)}/${Number(m.total)} · błędy: ${Number(m.failed)} · aktualne oferty: ${Number(m.found)} · wysłane alerty lotnicze: ${Number(m.sent)}</span>
+          <span>Pokrycie: ${pct} · ${Number(m.recent)}/${Number(m.total)}</span>
+          <progress aria-label="Pokrycie w ciągu 24 godzin" value="${Number(m.recent)}" max="${Number(m.total)||1}"></progress>
+          <span>W kolejce: ${Number(m.due)} · nigdy niesprawdzone od zmiany filtrów: ${m.unchecked==null?"—":Number(m.unchecked)} · błędy: ${Number(m.failed)}</span>
+          <span>Aktualne oferty: ${Number(m.found)} · wysłane alerty lotnicze: ${Number(m.sent)}</span>
           <small class="${overdue?"scan-health-warning":""}">${overdue?"Bez skanu ponad 8 h · ":""}Ostatni wynik: ${dateTimeFmt(m.checked)}</small></div>`;
       }).join("")||"Brak aktywnych monitorów"}</section>`;
   }

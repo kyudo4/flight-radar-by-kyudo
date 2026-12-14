@@ -146,6 +146,9 @@ create unique index flight_offer_test_identity on public.flight_offers(fingerpri
 alter table public.scan_runs add column blocked boolean default false,
   add column query_count integer default 0, add column error text;
 \ir ../supabase/migrations/20261213000200_google_scan_pause.sql
+alter table public.scan_runs add column due_count integer default 0,
+  add column deferred_count integer default 0;
+\ir ../supabase/migrations/20261214000100_queue_recovery.sql
 begin;
 do $$
 begin
@@ -305,6 +308,38 @@ rollback;
 
 -- Queue reconciliation can be repeated and replaces stale combinations
 -- without unique-key conflicts.
+begin;
+do $$
+declare
+  q uuid := gen_random_uuid();
+  m uuid := '10000000-0000-0000-0000-000000000001';
+  stamp timestamptz := '2027-01-01 10:00:00+00';
+  batch jsonb;
+  delay integer;
+begin
+  insert into public.monitor_scan_items(id,monitor_id,origin,destination,cabin,travel_date)
+    values(q,m,'WAW','NRT','economy','2027-06-01');
+  batch := jsonb_build_array(jsonb_build_object('id',q,'generation',0,'report','{}'::jsonb));
+  perform public.finish_radar_task(batch,false,stamp);
+  if (select next_scan_at from public.monitor_scan_items where id=q)<>stamp+interval '12 hours'
+    then raise exception 'distant empty search'; end if;
+  foreach delay in array array[1,3,6,12,12] loop
+    perform public.finish_radar_task(batch,true,stamp);
+    if not exists(select from public.monitor_scan_items where id=q and last_report ? 'failed'
+       and next_scan_at=stamp+make_interval(hours=>delay))
+      then raise exception 'wrong delay %',delay; end if;
+  end loop;
+  perform public.finish_radar_task(jsonb_set(batch,'{0,report}','{"matched":2,"deal":1}'),false,stamp);
+  if not exists(select from public.monitor_scan_items where id=q and not last_report ? 'streak'
+     and next_scan_at=stamp+interval '3 hours') then raise exception 'deal should reset retry'; end if;
+  perform public.finish_radar_task(jsonb_set(batch,'{0,report}','{"matched":1}'),false,stamp);
+  if (select next_scan_at from public.monitor_scan_items where id=q)<>stamp+interval '6 hours'
+    then raise exception 'ordinary fare'; end if;
+  perform public.finish_radar_task(batch,true,stamp);
+  if (select next_scan_at from public.monitor_scan_items where id=q)<>stamp+interval '1 hour'
+    then raise exception 'backoff not reset'; end if;
+end $$;
+rollback;
 select public.sync_monitor_scan_items(
   '10000000-0000-0000-0000-000000000001',
   '[{"origin":"WAW","destination":"NRT","travel_date":"2026-10-01","return_date":null,"trip_type":"one_way","cabin":"economy"}]'::jsonb
