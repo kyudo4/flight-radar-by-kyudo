@@ -45,6 +45,7 @@ window.supabase={createClient(){return {
     if(name==="radar_delivery") return {data:[{match_id:"match",state:"sent",price:1300,delivered:"2026-12-12T10:00:00Z"}]};
     if(name==="radar_recheck" && p.p_match==="match") return {data:"queued"};
     if(name==="radar_admin") return {data:{due_unique:30,completed_24h:48,rows:[{user_id:"owner",found:1,total:8,recent:5,due:3,unchecked:2,failed:1,sent:2}],
+        sources:{first_checks:3,refreshes:2,shared_savings:1},
         timer:{tick:"2026-12-12T12:00:00Z",last_scan_request:"2026-12-12T11:50:00Z",scan_start:"2026-12-12T11:51:00Z"}}};
     if(name==="radar_overview")return {data:[{monitor_id:"m",offers:1,cheapest:1300,calendar:[{day:"2027-01-30",best:1300}]}]};
     if(name==="radar_bookmark"){ window.saved=p.p_saved; return {data:true}; }
@@ -171,6 +172,7 @@ def run():
             page.goto("https://radar.test/")
             page.locator("#adminTab").click()
             expect(page.locator("#adminHealth")).to_contain_text("start potwierdzony")
+            expect(page.locator("#adminHealth")).to_contain_text("pierwsze sprawdzenia: 3 · odświeżenia: 2")
             expect(page.locator(".radar-metrics").first).to_contain_text("1/1")
             expect(page.locator(".radar-metrics").last).to_contain_text("ok. 15 godz.")
             expect(page.locator(".health-row")).to_contain_text("62,5%")

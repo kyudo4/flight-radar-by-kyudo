@@ -35,6 +35,7 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           GOOGLE_RENDERED_FIRST: "true"
+          GOOGLE_NAVIGATION_INTERVAL_SECONDS: "5"
           GOOGLE_BROWSER_QUERY_LIMIT: "8"
           CATALOG_ONLY: ${{ inputs.catalog_only == true && 'true' || 'false' }}
         run: |

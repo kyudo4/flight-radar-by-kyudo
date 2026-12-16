@@ -3,6 +3,7 @@ import html
 import json
 import re
 import unicodedata
+import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
@@ -69,7 +70,12 @@ def items(feed):
     try:
         req = urllib.request.Request(feed["url"], headers={"User-Agent": "FlightRadarByKyudo/2.0"})
         with urllib.request.urlopen(req, timeout=10) as response:
-            root = ET.fromstring(response.read())
+            data = response.read(2_000_001)
+            if len(data) > 2_000_000:
+                raise ValueError("Kanał RSS przekracza 2 MB")
+            root = ET.fromstring(data)
+        if root.tag not in ("rss", "{http://www.w3.org/2005/Atom}feed"):
+            raise ValueError("Odpowiedź nie jest kanałem RSS/Atom")
         result = []
         for node in root.iter("item"):
             if fresh(node.findtext("pubDate")):
@@ -86,6 +92,17 @@ def items(feed):
         # Keep the collector resilient, but expose the source failure to the
         # scanner so a run cannot look healthy while a feed is unavailable.
         FEED_STATUS[name] = {"ok": False, "count": 0, "error": str(exc)[:160]}
+        if isinstance(exc, urllib.error.HTTPError) and exc.code in (429, 503):
+            FEED_STATUS[name]["limited"] = True
+            retry = (exc.headers or {}).get("Retry-After", "").strip()
+            try:
+                if retry.isdecimal():
+                    deadline = datetime.now(timezone.utc).timestamp() + int(retry)
+                else:
+                    deadline = parsedate_to_datetime(retry).timestamp()
+                FEED_STATUS[name]["retry_at"] = int(deadline)
+            except (TypeError, ValueError, OverflowError, OSError):
+                pass
         return []
 
 
@@ -219,19 +236,56 @@ def read_feeds(retries, now):
             else:
                 streak = min(4, int(retries.get(name, {}).get("streak", 0)) + 1)
                 delay = (1, 2, 4, 8)[streak - 1]
-                retries[name] = {"streak":streak, "until":int(now.timestamp()) + 3600 * delay}
+                if status.get("limited"):
+                    delay = max(6, delay)
+                retries[name] = {"streak":streak, "until":max(int(now.timestamp()) + 3600 * delay,
+                                                              status.get("retry_at", 0))}
             yield from records
 
 
-def candidates(monitors, retries=None):
+def collect(retries):
     FEED_STATUS.clear()
+    return list(read_feeds(retries, datetime.now(timezone.utc)))
+
+
+def route_hints(records, rows):
+    """Rank existing queries only. Never infer a ticket or its price from a headline."""
+    routes = {(r["origin"], r["destination"]) for r in rows}
+    aliases = {}
+    for code in {c for pair in routes for c in pair}:
+        names = [code, AIRPORT_NAMES.get(code), *AIRPORT_ALIASES.get(code, [])]
+        aliases[code] = re.compile(r"\b(?:" + "|".join(re.escape(_fold(n)) for n in names if n) + r")\b")
+    hints = set()
+    for entry in records:
+        title = _fold(entry["title"][:500])
+        if not entry["link"] or re.search(r"\b(?:hotel\w*|resort|all inclusive|miles|points|pakiet\w*)\b", title):
+            continue
+        if not re.search(r"\b(?:loty|lot|flights?|fare|roundtrip|airlines?|bilety|nonstop)\b", title) and not price(title):
+            continue
+        hits = {code: pattern.search(title) for code, pattern in aliases.items()}
+        matches = [(a,b) for a,b in routes if hits[a] and hits[b] and hits[a].end() <= hits[b].start()]
+        if len(matches) == 1:
+            cabin = ("first" if "first class" in title else "business" if "business" in title
+                     else "premium-economy" if "premium economy" in title else "economy")
+            hints.add((*matches[0], cabin))
+    return hints
+
+
+def candidates(monitors, retries=None, records=None):
     out = []
     origin_pool = sorted({str(code).upper() for monitor in monitors for code in (monitor.get("filters") or {}).get("origins", [])})
     destination_pool = sorted({str(code).upper() for monitor in monitors for code in (monitor.get("filters") or {}).get("destinations", [])})
     if not origin_pool or not destination_pool:
         return out
-    for item in read_feeds(retries if retries is not None else {}, datetime.now(timezone.utc)):
+    if records is None:
+        records = collect(retries if retries is not None else {})
+    hints_only = {feed["name"] for feed in FEEDS if feed.get("hint_only")}
+    for item in records:
+        if item["source"] in hints_only:
+            continue
         text = (item["title"] + " " + item["description"]).lower()
+        if re.search(r"\b(?:round[ -]?trip|return flights?|w obie strony|tam i z powrotem)\b", text):
+            continue
         if not re.search(r"business|first|premium fare|lie[- ]flat", text):
             continue
         if re.search(r"miles|points|award ticket|loyalty points|mile redemption", text):

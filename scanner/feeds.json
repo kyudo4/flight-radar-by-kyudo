@@ -3,7 +3,9 @@
   {"name":"One Mile at a Time","url":"https://onemileatatime.com/feed/"},
   {"name":"Travel Dealz","url":"https://travel-dealz.com/feed/"},
   {"name":"Secret Flying","url":"https://news.google.com/rss/search?q=site:secretflying.com+business+OR+first+when:14d&hl=en-US&gl=US&ceid=US:en"},
-  {"name":"Fly4Free","url":"https://news.google.com/rss/search?q=site:fly4free.com+business+class+when:14d&hl=en-US&gl=US&ceid=US:en"},
-  {"name":"View From The Wing","url":"https://news.google.com/rss/search?q=site:viewfromthewing.com+fare+deal+when:14d&hl=en-US&gl=US&ceid=US:en"},
+  {"name":"Fly4Free","url":"https://www.fly4free.com/feed/"},
+  {"name":"Fly4Free PL","url":"https://www.fly4free.pl/feed/","hint_only":true},
+  {"name":"The Flight Deal","url":"https://www.theflightdeal.com/feed/","hint_only":true},
+  {"name":"View From The Wing","url":"https://viewfromthewing.com/feed/"},
   {"name":"FlyerTalk Premium Deals","url":"https://news.google.com/rss/search?q=site:flyertalk.com+premium+fare+OR+business+class+when:14d&hl=en-US&gl=US&ceid=US:en"}
 ]

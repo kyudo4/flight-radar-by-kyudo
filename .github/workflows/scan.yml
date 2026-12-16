@@ -86,6 +86,7 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           GOOGLE_RENDERED_FIRST: "true"
+          GOOGLE_NAVIGATION_INTERVAL_SECONDS: "5"
         run: python scripts/diagnose_google_source.py
       - name: Run shared scan
         id: shared_scan
@@ -96,12 +97,12 @@ jobs:
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           GOOGLE_RENDERED_FIRST: "true"
-          # Main scans use the full safe budget. The hourly recovery runner
-          # gets a deliberately smaller budget so a parser failure does not
-          # turn every hour into another full Google sweep.
+          # Upper bounds. The scanner applies the smaller automatic batch,
+          # recovery and recent-block limits before selecting any queries.
           MAX_STANDARD_QUERIES: ${{ (github.event.schedule == '47 * * * *' || github.event.schedule == '*/15 * * * *') && '400' || '800' }}
           MAX_FIRST_QUERIES: ${{ (github.event.schedule == '47 * * * *' || github.event.schedule == '*/15 * * * *') && '30' || '150' }}
-          GOOGLE_REQUEST_DELAY_SECONDS: "1.5"
+          GOOGLE_REQUEST_DELAY_SECONDS: "5"
+          GOOGLE_NAVIGATION_INTERVAL_SECONDS: "5"
           MAX_SCAN_RUNTIME_SECONDS: "1200"
           ALLOW_SCAN_CONTINUATION: ${{ github.event.schedule == '17 */6 * * *' || github.event.schedule == '47 * * * *' }}
           FAILED_ONLY: ${{ inputs.failed_only == true }}

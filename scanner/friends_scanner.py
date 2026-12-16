@@ -429,16 +429,16 @@ def fetch_scan_queue_summary():
         return {}
 
 
-def rss_retry_state():
-    # Keep only per-source deadlines in the existing run record; no new table.
+def previous_scan_state():
+    # Resume the rotation even after a blocked run or a skipped hourly check.
     try:
         rows = api("GET", "scan_runs", params={
             "select":"sources", "sources->rss_retry":"not.is.null",
             "finished_at":"not.is.null", "order":"finished_at.desc", "limit":"1",
         })
-        return (rows[0]["sources"].get("rss_retry") or {}) if rows else {}
+        return (rows[0]["sources"] or {}) if rows else {}
     except Exception as exc:
-        log("Historia RSS niedostępna (%s)" % type(exc).__name__)
+        log("Historia rotacji i RSS niedostępna (%s)" % type(exc).__name__)
         return {}
 
 
@@ -499,6 +499,15 @@ def adaptive_query_limits():
             "finished_at": "not.is.null", "order": "finished_at.desc", "limit": "2",
         })
         stage = recovery_stage(recent)
+        # A pair of small successful runs must not erase a recent block.
+        if stage > 1:
+            since = datetime.now(timezone.utc) - timedelta(hours=24)
+            if api("GET", "scan_runs", params={
+                "select": "id", "or": "(status.eq.blocked,blocked.eq.true)",
+                "finished_at": "gte." + since.isoformat(), "limit": "1",
+            }):
+                stage = 1
+                log("Blokada w ostatniej dobie: utrzymuję limit do 8 + 2 First.")
     except Exception as exc:
         log("Brak historii skanów (%s); używam limitu kontrolnego" % type(exc).__name__)
         stage = 0
@@ -631,6 +640,14 @@ def _rotate_bucket(items, max_count, allowed_cabins):
     for groups in by_cabin_monitor.values():
         for entries in groups.values():
             entries.sort(key=lambda entry: _queue_item_priority(entry[1]))
+            # At most one headline hint per monitor/cabin. Do not displace
+            # manual checks, refreshes or other monitors' turns.
+            if not entries[0][1].get("recheck_at"):
+                hint = next((i for i, (_, row) in enumerate(entries)
+                             if row.get("_hint") and not row.get("last_scanned_at")
+                             and not (row.get("last_report") or {}).get("failed")), None)
+                if hint is not None:
+                    entries.insert(0, entries.pop(hint))
 
     cabin_priority = {"business": 0, "economy": 1, "premium-economy": 2, "first": 3}
     # Give a new/edited monitor a first result even on short passes. Keep the
@@ -646,6 +663,8 @@ def _rotate_bucket(items, max_count, allowed_cabins):
     monitor_ids = {cabin: sorted(
         by_cabin_monitor[cabin],
         key=lambda monitor_id: (
+            not bool(by_cabin_monitor[cabin][monitor_id][0][1].get("recheck_at")),
+            by_cabin_monitor[cabin][monitor_id][0][1].get("_monitor_checked") or "",
             _queue_item_priority(by_cabin_monitor[cabin][monitor_id][0][1]),
             monitor_id,
         ),
@@ -687,7 +706,7 @@ def _rotate_bucket(items, max_count, allowed_cabins):
     return [item for key in selected_keys for item in by_key[key]]
 
 
-def _select_fair_bucket(items, max_count, allowed_cabins):
+def _select_fair_bucket(items, max_count, allowed_cabins, offset=0):
     """Reserve turns for first reads, good fares, old refreshes and retries.
 
     Rank the shared query once but keep every matching monitor attached.
@@ -729,10 +748,10 @@ def _select_fair_bucket(items, max_count, allowed_cabins):
         selected = _rotate_bucket(rows, max_count, allowed_cabins)
         ordered[name] = list(reversed(dict.fromkeys(key(row) for row in selected)))
     # Priority first, then 7/10 for new combinations. Unused slots spill over.
-    cycle = ("new","new","deal","new","new","retry","new","refresh","new","new")
     result = []
     for i in range(max_count):
-        for name in ("priority", cycle[i % len(cycle)], "new", "deal", "refresh", "retry"):
+        slot = QUEUE_CYCLE[(offset + i) % len(QUEUE_CYCLE)]
+        for name in ("priority", slot, "new", "deal", "refresh", "retry"):
             if ordered.get(name):
                 result.extend(groups[ordered[name].pop()])
                 break
@@ -741,11 +760,24 @@ def _select_fair_bucket(items, max_count, allowed_cabins):
     return result
 
 
-def select_scan_items(due_items, max_standard=MAX_STANDARD, max_first=MAX_FIRST):
+QUEUE_CYCLE = ("new","new","deal","new","new","retry","new","refresh","new","new")
+
+
+def select_scan_items(due_items, max_standard=MAX_STANDARD, max_first=MAX_FIRST, offsets=None):
     """Wybiera zadania fair-use po monitorze i klasie, bez głodzenia Economy."""
-    standard = _select_fair_bucket(due_items, max_standard, {"business", "economy", "premium-economy"})
-    first = _select_fair_bucket(due_items, max_first, {"first"})
+    offsets = offsets or {}
+    standard = _select_fair_bucket(due_items, max_standard, {"business", "economy", "premium-economy"}, offsets.get("standard", 0))
+    first = _select_fair_bucket(due_items, max_first, {"first"}, offsets.get("first", 0))
     return standard + first
+
+
+def advance_rotation(offsets, tasks):
+    """Only finished attempts consume a turn, not the unstarted tail of a batch."""
+    updated = dict(offsets)
+    for task in tasks:
+        key = "first" if task["cabin"] == "first" else "standard"
+        updated[key] = (updated.get(key, 0) + 1) % len(QUEUE_CYCLE)
+    return updated
 
 
 def interleave_scan_tasks(standard_tasks, first_tasks):
@@ -839,6 +871,10 @@ def offer_fingerprint(task, flight):
         flight.get("return_stops", ""), flight.get("aircraft", ""),
         flight.get("flight_numbers", ""), flight.get("segments", ""),
     ))
+    # A newsletter must never overwrite a verified fare with the same details.
+    source = str(flight.get("source") or "Google Flights")
+    if "google" not in source.lower():
+        raw += "|lead|" + source
     return hashlib.sha1(raw.encode()).hexdigest()
 
 
@@ -1749,15 +1785,33 @@ def run_reserved_scan(remaining=None):
     due_item_count = int(queue_summary.get("due_item_count") or len(all_due_items))
     total_queue_count = int(queue_summary.get("total_queue_count") or due_item_count)
     active_by_id = {m["id"]: m for m in active}
+    previous_state = previous_scan_state()
+    feed_retries = previous_state.get("rss_retry") or {}
+    rss.FEED_STATUS.clear()
+    records = []
+    hints = set()
+    if active and os.getenv("FAILED_ONLY") != "true":
+        try:
+            records = rss.collect(feed_retries)
+            hints = rss.route_hints(records, all_due_items)
+        except Exception as exc:
+            log("Brak wskazówek RSS (%s); zachowuję kolejność monitora" % type(exc).__name__)
+            rss.FEED_STATUS["Wskazówki"] = {"ok":False, "error":type(exc).__name__}
+            records = []
     for item in all_due_items:
         owner = active_by_id[item["monitor_id"]]
         item["user_id"] = owner["user_id"]
+        item["_monitor_checked"] = owner.get("last_scanned_at")
+        item["_hint"] = (item["origin"], item["destination"], item["cabin"]) in hints
         item["_first_read"] = not owner.get("last_scanned_at") and not item.get("last_scanned_at")
-    if os.getenv("WATCHDOG") == "true":
-        limits = {"standard":min(400,limits["standard"]), "first":min(30,limits["first"])}
+    if os.getenv("WATCHDOG") == "true" or os.getenv("GITHUB_EVENT_NAME") == "schedule":
+        limits = {"standard":min(16,limits["standard"]), "first":min(3,limits["first"])}
     if remaining is not None:
         limits = {k:min(v,remaining[k]) for k,v in limits.items()}
-    due_items = select_scan_items(all_due_items, max_standard=limits["standard"], max_first=limits["first"])
+    offsets = previous_state.get("queue_offsets") or {}
+    due_items = select_scan_items(all_due_items, max_standard=limits["standard"], max_first=limits["first"],
+                                  offsets=offsets)
+    unchecked = {item["id"] for item in due_items if not item.get("last_scanned_at")}
     # Keep the unbounded unique queue as the completion reference. Comparing
     # against a list created after select_scan_items() made a partial scan look
     # complete and could age unrelated offers globally.
@@ -1791,6 +1845,7 @@ def run_reserved_scan(remaining=None):
     source_errors_in_row, source_error_routes = reset_source_error_streak()
     successful_google_tasks = 0
     completed_tasks = 0
+    first_checks = shared_savings = 0
     failed_google_tasks = 0
     source_degraded = False
     source_capacity_reached = False
@@ -1957,6 +2012,8 @@ def run_reserved_scan(remaining=None):
                     # hard Google blocks still use the separate break above.
             else:
                 completed_tasks += 1
+                first_checks += int(any(item in unchecked for item in task["item_ids"]))
+                shared_savings += len(task["item_ids"]) - 1
             if pause_until:
                 # Another collector saw a block. Do not start a fresh six hours.
                 task_errors.append("Przerwa po blokadzie Google do %s" % pause_until)
@@ -1971,9 +2028,11 @@ def run_reserved_scan(remaining=None):
         # RSS nie zużywa limitu zapytań Google, ale przechodzi ten sam filtr
         # dat, klasy, trasy i osobnych reguł Telegrama.
         rss_active = [m for m in active if trip_type(m.get("filters") or {}) == "one_way"]
-        feed_retries = rss_retry_state()
-        rss_candidates = rss.candidates([] if os.getenv("FAILED_ONLY") == "true" else rss_active,
-                                        retries=feed_retries)
+        try:
+            rss_candidates = rss.candidates(rss_active, records=records)
+        except Exception as exc:
+            rss.FEED_STATUS["Dopasowania"] = {"ok":False, "error":type(exc).__name__}
+            rss_candidates = []
         for source_name, source_state in rss.FEED_STATUS.items():
             if source_state.get("waiting"):
                 continue
@@ -2051,6 +2110,11 @@ def run_reserved_scan(remaining=None):
             "coverage_percent": coverage_percent,
             "offer_count": offers_count,
             "sources": {"watchdog": os.getenv("WATCHDOG") == "true",
+                        "queue_offsets": advance_rotation(offsets, attempted),
+                        "first_checks": first_checks,
+                        "refreshes": completed_tasks - first_checks,
+                        "shared_savings": shared_savings,
+                        "route_hints": len(hints),
                         "recovery_stage": stage,
                         "google_errors": failed_google_tasks,
                         "degraded": source_degraded or source_capacity_reached or runtime_limit_reached,
@@ -2072,6 +2136,8 @@ def run_reserved_scan(remaining=None):
         log("Wykonane zapytania: %d/%d zaplanowanych, udane: %d, błędy źródła: %d, pozostałe: %d, pokrycie: %.2f%%" % (
             executed_count, selected_count, successful_google_tasks, failed_google_tasks, deferred_count, coverage_percent))
         log("Oferty: %d, alerty Telegram dodane do kolejki: %d" % (offers_count, sent_count))
+        log("Pierwsze sprawdzenia: %d, odświeżenia: %d, dodatkowe pozycje obsłużone wspólnie: %d" %
+            (first_checks, completed_tasks - first_checks, shared_savings))
         if blocked:
             report_controlled_pause()
             return None

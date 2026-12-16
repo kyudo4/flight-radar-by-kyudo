@@ -234,9 +234,10 @@ przechodzą do klas, które mają zadania. Identyczne zadania są wykonywane tyl
 Kolejka jest stronicowana,
 więc duża liczba monitorów nie ucina jej po pierwszych 20 000 rekordów.
 
-Standardowy limit głównego skanu wynosi obecnie 800 + 150 First. Cogodzinny proces naprawczy
-ma osobny, mniejszy budżet 400 + 30 First, aby ponawiać błędne pozycje bez uruchamiania kolejnego
-pełnego przebiegu. Przycisk administratora „Uruchom zaległe skany” wymusza tylko oczekujące
+Skan automatyczny (w tym zegar Supabase) wybiera najwyżej 16 standardowych kombinacji
+i 3 First, a przez dobę od blokady wszystkie skany mają limit 8 + 2 First lub niższy.
+Limity techniczne workflow 800 + 150 First oraz 400 + 30 First nie znoszą tych ograniczeń.
+Przycisk administratora „Uruchom zaległe skany” wymusza tylko oczekujące
 pozycje, a „Skanuj z większym limitem” poza okresem wznowienia ma limit 1000 + 200 First.
 Po pierwszym 403/409/429/503, CAPTCHA albo nieobsługiwanym ekranie zgody odczyt
 zatrzymuje się na 6 godzin. Skan monitorów zaczyna ponownie od maksymalnie 4 kombinacji
@@ -250,8 +251,10 @@ Dotyczy to także ręcznych uruchomień. Etap zapisuje się w `scan_runs.sources
 Najpierw wybierane są wymuszone sprawdzenia i pierwszy odczyt nowego lub zmienionego
 monitora. W cyklu dziesięciu miejsc planujemy siedem nowych kombinacji, odświeżenie
 okazji, ponowienie i zwykłe odświeżenie. Wolne miejsca przejmują inne grupy.
-Oferty co najmniej 10% poniżej budżetu wracają do kolejki po 3 h, brak dopasowania
-ponad 60 dni przed wylotem po 12 h, pozostałe poprawne odczyty po 6 h.
+Pozycja w cyklu jest zapamiętywana osobno dla First i pozostałych klas.
+Oferty co najmniej 10% poniżej budżetu wracają do kolejki po 3 h. Przy braku dopasowania
+ponad 60 dni przed wylotem przerwa wynosi 24 h, 31–60 dni przed wylotem 12 h.
+Pozostałe poprawne odczyty wracają po 6 h.
 Są to najwcześniejsze terminy, nie gwarantowane godziny wykonania. Panel administratora
 szacuje czas obsługi bieżących zaległości na podstawie wykonanej pracy z ostatnich
 24 godzin, łącznie z przerwami, bez uwzględnienia przyszłych zadań.
@@ -269,6 +272,9 @@ Przejściowy błąd lekkiego parsera pojedynczej trasy dostaje jedną dodatkową
 Po wyczerpaniu prób samej przeglądarki skaner nie uruchamia już drugiej serii, a pozycja
 wraca do kolejki po 1, 3, 6 lub 12 h zależnie od liczby kolejnych błędów.
 Udany odczyt zeruje licznik. Każdy kanał RSS ma osobną przerwę 1, 2, 4 lub 8 h.
+Po HTTP 429/503 czeka co najmniej 6 h oraz respektuje dłuższe Retry-After.
+Fly4Free PL i The Flight Deal pomagają jedynie wybrać trasę do sprawdzenia.
+Nagłówek nie tworzy zapytania spoza filtrów i nie potwierdza ceny.
 Zapisana blokada Google oznacza ostrzeżenie w Actions, nie awarię. Całkowity
 brak poprawnych odczytów z powodu błędu parsera nadal zgłasza awarię.
 Jeżeli część tras przejdzie, przebieg kończy się

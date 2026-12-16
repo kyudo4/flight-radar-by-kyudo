@@ -949,6 +949,8 @@
         <div><strong>${eta}</strong>na obecną kolejkę</div>
       </div>
       <p class="muted">Szacunek przy tempie z ostatnich 24 h, bez nowych zadań i odświeżeń. Jedno zapytanie może obsłużyć kilka monitorów.</p>
+      ${src.first_checks!=null?`<p>Ostatni skan · pierwsze sprawdzenia: ${Number(src.first_checks)} · odświeżenia: ${Number(src.refreshes)} · dodatkowe pozycje sprawdzone wspólnie: ${Number(src.shared_savings)}</p>
+        <p class="muted">Pierwsze sprawdzenie oznacza nowy wynik dla co najmniej jednego monitora od zmiany filtrów.</p>`:""}
       ${stats.source_history?.length?`<p>Problemy w ostatnich skanach (${stats.source_history.length}): ${issues||"brak"}</p>`:""}
       <p>Google Flights: ${sourceLabel[src.google]||"brak danych"} · ${dateTimeFmt(src.at)}<br>
       Rainbow: ${Date.now()-Date.parse(stats.charters)>43200000?"nieaktualne · ":""}${dateTimeFmt(stats.charters)}<br>RSS: ${feeds||"brak danych"}</p>

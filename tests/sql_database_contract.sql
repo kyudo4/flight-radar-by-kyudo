@@ -149,6 +149,7 @@ alter table public.scan_runs add column blocked boolean default false,
 alter table public.scan_runs add column due_count integer default 0,
   add column deferred_count integer default 0;
 \ir ../supabase/migrations/20261214000100_queue_recovery.sql
+\ir ../supabase/migrations/20261216000100_reduce_empty_refreshes.sql
 begin;
 do $$
 begin
@@ -321,8 +322,17 @@ begin
     values(q,m,'WAW','NRT','economy','2027-06-01');
   batch := jsonb_build_array(jsonb_build_object('id',q,'generation',0,'report','{}'::jsonb));
   perform public.finish_radar_task(batch,false,stamp);
-  if (select next_scan_at from public.monitor_scan_items where id=q)<>stamp+interval '12 hours'
+  if (select next_scan_at from public.monitor_scan_items where id=q)<>stamp+interval '24 hours'
     then raise exception 'distant empty search'; end if;
+  update public.monitor_scan_items set travel_date='2027-03-02' where id=q;
+  perform public.finish_radar_task(batch,false,stamp);
+  if (select next_scan_at from public.monitor_scan_items where id=q)<>stamp+interval '12 hours'
+    then raise exception '60 days before departure'; end if;
+  update public.monitor_scan_items set travel_date='2027-01-31' where id=q;
+  perform public.finish_radar_task(batch,false,stamp);
+  if (select next_scan_at from public.monitor_scan_items where id=q)<>stamp+interval '6 hours'
+    then raise exception '30 days before departure'; end if;
+  update public.monitor_scan_items set travel_date='2027-06-01' where id=q;
   foreach delay in array array[1,3,6,12,12] loop
     perform public.finish_radar_task(batch,true,stamp);
     if not exists(select from public.monitor_scan_items where id=q and last_report ? 'failed'

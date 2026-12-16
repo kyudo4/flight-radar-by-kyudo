@@ -1498,7 +1498,9 @@ begin
           when 2 then interval '6 hours' else interval '12 hours' end
         when t.report->>'deal'='1' and t.report ? 'matched' then interval '3 hours'
         when not (t.report ? 'matched')
-          and q.travel_date > (p_at at time zone 'Europe/Warsaw')::date + 60 then interval '12 hours'
+          and q.travel_date > (p_at at time zone 'Europe/Warsaw')::date + 60 then interval '24 hours'
+        when not (t.report ? 'matched')
+          and q.travel_date > (p_at at time zone 'Europe/Warsaw')::date + 30 then interval '12 hours'
         else interval '6 hours' end
   from jsonb_to_recordset(p_items) as t(id uuid, generation bigint, report jsonb), public.monitors m
   where q.id=t.id and m.id=q.monitor_id and m.status='active'

@@ -38,6 +38,7 @@ _BROWSER = None
 _CONTEXT = None
 _PAGE = None
 _QUERY_COUNT = 0
+_LAST_NAVIGATION = None
 _LIVE_RETURNS = 0
 _EARLY_ERRORS = 0
 
@@ -285,6 +286,19 @@ def _wait_for_cards(page, timeout_ms=25000, *, retry_available=False):
     raise BrowserParseError("Brak kart lotów na stronie po oczekiwaniu")
 
 
+def _pace_navigation():
+    """Space both initial searches and return selections, including retries."""
+    global _LAST_NAVIGATION
+    delay = float(os.getenv("GOOGLE_NAVIGATION_INTERVAL_SECONDS", "0"))
+    if delay <= 0:
+        return
+    if _LAST_NAVIGATION is not None:
+        remaining = delay - (time.monotonic() - _LAST_NAVIGATION)
+        if remaining > 0:
+            time.sleep(remaining)
+    _LAST_NAVIGATION = time.monotonic()
+
+
 def _consume_query_slot():
     """Count every rendered page load, including round-trip sub-pages."""
     global _QUERY_COUNT
@@ -314,6 +328,7 @@ def _click_card(page, label):
             # accessible card container.  A normal Playwright click is then
             # rejected as "pointer events intercepted" even though the card
             # is visible and uniquely identified by its complete label.
+            _pace_navigation()
             candidate.first.click(timeout=15000, force=True)
             return True
     return False
@@ -416,6 +431,7 @@ def _load_cards(page, url, returning=False):
         response = None
         try:
             _consume_query_slot()
+            _pace_navigation()
             response = page.goto(url, wait_until="domcontentloaded", timeout=45000)
             if getattr(response, "status", None) in {403, 409, 429, 503}:
                 raise BrowserBlockedError("Google: http_status")

@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scanner"))
 import friends_scanner as scanner
+import google_browser
 import radar_notices as notices
 import rss
 import telegram_delivery as delivery
@@ -14,6 +15,81 @@ import telegram_delivery as delivery
 
 class RadarTests(unittest.TestCase):
     now = datetime(2026, 12, 12, tzinfo=timezone.utc)
+
+    def test_single_slot_batches_resume_rotation_across_runs(self):
+        base = dict(origin="WAW", destination="BKK", cabin="first", monitor_id="m")
+        rows = [dict(base, id="new", travel_date="2027-01-01"),
+                dict(base, id="deal", travel_date="2027-01-02", last_scanned_at="y", last_report={"deal":1}),
+                dict(base, id="refresh", travel_date="2027-01-03", last_scanned_at="y"),
+                dict(base, id="retry", travel_date="2027-01-04", last_report={"failed":1})]
+        offsets = {"standard":5}
+        seen = []
+        for _ in range(10):
+            batch = scanner.select_scan_items(rows, 0, 1, offsets)
+            seen.append(batch[0]["id"])
+            offsets = scanner.advance_rotation(offsets, batch)
+        self.assertCountEqual(seen, ["new"] * 7 + ["deal","retry","refresh"])
+        self.assertEqual(offsets, {"standard":5, "first":0})
+
+    def test_recent_block_caps_even_manual_full_pass(self):
+        good = dict(status="partial",sources={"google":"ok","recovery_stage":1},
+                    failed_count=0,query_count=10,selected_count=10)
+        with patch.object(scanner,"FULL_QUEUE_SCAN",True), patch.object(
+                scanner,"api",side_effect=[[good,good],[{"id":"block"}],[good,good],[]]):
+            self.assertEqual(scanner.adaptive_query_limits(), {"stage":1,"standard":8,"first":2})
+            self.assertEqual(scanner.adaptive_query_limits(), {"stage":2,"standard":16,"first":3})
+
+    def test_browser_pacing_waits_only_for_remaining_time(self):
+        with patch.dict(scanner.os.environ, {"GOOGLE_NAVIGATION_INTERVAL_SECONDS":"5"}), \
+                patch.object(google_browser, "_LAST_NAVIGATION", 10), \
+                patch.object(google_browser.time, "monotonic", side_effect=[13,15,21,21]), \
+                patch.object(google_browser.time, "sleep") as sleep:
+            google_browser._pace_navigation()
+            google_browser._pace_navigation()
+            sleep.assert_called_once_with(2)
+
+    def test_rss_hints_stay_in_scope_and_do_not_create_prices(self):
+        base = dict(origin="WAW", cabin="economy", monitor_id="m")
+        rows = [dict(base,id="a",destination="SIN",travel_date="2027-01-01"),
+                dict(base,id="b",destination="BKK",travel_date="2027-01-02")]
+        record = dict(title="Loty Warszawa – Bangkok 1599 PLN", source="Fly4Free PL",
+                      link="https://example.com", description="Business 900 EUR 2027-01-02")
+        self.assertEqual(rss.route_hints([record],rows),{("WAW","BKK","economy")})
+        for title in ("Loty Bangkok – Warszawa", "Loty Warszawa – Bangkok z hotelem",
+                      "Loty Warszawa – Kraków"):
+            self.assertFalse(rss.route_hints([dict(record,title=title)],rows))
+        rows[1]["_hint"] = True
+        self.assertEqual(scanner.select_scan_items(rows,1,0),[rows[1]])
+        rows[0]["recheck_at"] = "2026-12-01"
+        self.assertEqual(scanner.select_scan_items(rows,1,0),[rows[0]])
+        monitor = {"filters":{"origins":["WAW"],"destinations":["BKK"],"cabins":["BUSINESS"],
+                              "from":"2027-01-02","to":"2027-01-02"}}
+        self.assertFalse(rss.candidates([monitor],records=[record]))
+
+    def test_rss_honours_provider_retry_after(self):
+        feed = {"name":"demo","url":"https://example.com"}
+        retries = {}
+        err = rss.urllib.error.HTTPError(feed["url"],429,"limited",
+                    {"Retry-After":"Sun, 13 Dec 2026 00:00:00 GMT"},None)
+        with patch.object(rss,"FEEDS",[feed]), patch.dict(rss.FEED_STATUS,clear=True), \
+                patch.object(rss.urllib.request,"urlopen",side_effect=err) as call:
+            self.assertFalse(list(rss.read_feeds(retries,self.now)))
+            self.assertEqual(retries["demo"]["until"],self.now.timestamp()+86400)
+            self.assertFalse(list(rss.read_feeds(retries,self.now+timedelta(hours=12))))
+            self.assertEqual(call.call_count,1)
+
+    def test_shared_rss_hint_never_replaces_google_or_duplicates_search(self):
+        row = dict(origin="WAW",destination="BKK",travel_date="2027-01-30",cabin="economy",
+                   id="a",monitor_id="ma",user_id="u1",_hint=True)
+        other = dict(row,id="b",monitor_id="mb",user_id="u2",_hint=False)
+        tasks = scanner.tasks_from_items(scanner.select_scan_items([row,other],1,0))
+        self.assertEqual(len(tasks),1)
+        self.assertCountEqual(tasks[0]["monitor_ids"],["ma","mb"])
+        flight = {"price_pln":1900,"airline":"LO","stops":0,"duration_h":12}
+        google = scanner.offer_payload(tasks[0],flight)
+        lead = scanner.offer_payload(tasks[0],dict(flight,source="Fly4Free"))
+        self.assertNotEqual(google["fingerprint"],lead["fingerprint"])
+        self.assertEqual(lead["verification_status"],"pending_verification")
 
     def test_priority_and_mixed_queue_preserve_shared_queries(self):
         base = dict(origin="WAW",destination="BKK",cabin="economy",monitor_id="old",
