@@ -69,6 +69,52 @@ class RadarTests(unittest.TestCase):
         self.assertEqual(send.call_args.args[1],"health:source:"+old)
         self.assertIn("nie zwrócił czytelnych wyników",send.call_args.args[2])
 
+    def test_one_notice_per_incident_until_two_consecutive_clean_batches(self):
+        state = {}
+        sent = []
+        health_keys = set()
+        runs = ("unavailable","partial","unavailable","clean","idle","unavailable",
+                "clean","partial","clean","idle","clean","unavailable","unavailable")
+        for i, result in enumerate(runs):
+            now = self.now + timedelta(hours=i)
+            at = now.isoformat()
+            outage = result == "unavailable"
+            incident, good = scanner.google_incident_state(
+                state, unavailable=outage, clean_batch=result=="clean", idle=result=="idle", at=at,
+            )
+            state = {"google_incident_at":incident, "google_clean_scans":good}
+            sources = {**state, "google":"unavailable" if outage else result}
+            last = {"status":"partial","finished_at":at,"started_at":at,"sources":sources}
+
+            def db(method,path,**kwargs):
+                if path == "scan_runs":
+                    return [last]
+                if path == "profiles":
+                    return [{"id":"admin"}]
+                if method == "POST" and path == "rpc/claim_radar_notice":
+                    key = kwargs["body"]["p_key"]
+                    if key not in health_keys:
+                        health_keys.add(key)
+                        return {"token":"ticket","chat_id":"test"}
+                    return None
+                if method == "DELETE":
+                    self.assertEqual(kwargs["params"]["notice_key"],"not.like.health:source:*")
+                return [{"sent_at":at}]
+
+            with patch.object(notices,"api",side_effect=db), patch.object(
+                    notices,"telegram",side_effect=lambda *a: sent.append(i) or {"ok":True}):
+                notices.health(now)
+        self.assertEqual(sent,[0,11])
+
+    def test_error_without_source_snapshot_breaks_recovery_not_incident(self):
+        state = {"google_incident_at":"ongoing","google_clean_scans":1}
+        row = {"sources":state,"status":"partial","finished_at":self.now.isoformat()}
+        with patch.object(scanner,"api",side_effect=[[row],[{"id":"failed"}]]) as api:
+            self.assertEqual(scanner.previous_scan_state(),
+                             {"google_incident_at":"ongoing","google_clean_scans":0})
+            self.assertEqual(api.call_args.kwargs["params"]["status"],"in.(error,blocked)")
+            self.assertEqual(api.call_args.kwargs["params"]["finished_at"],"gt."+row["finished_at"])
+
     def test_single_slot_batches_resume_rotation_across_runs(self):
         base = dict(origin="WAW", destination="BKK", cabin="first", monitor_id="m")
         rows = [dict(base, id="new", travel_date="2027-01-01"),

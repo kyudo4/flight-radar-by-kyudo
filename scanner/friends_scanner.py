@@ -430,16 +430,39 @@ def fetch_scan_queue_summary():
 
 
 def previous_scan_state():
-    # Resume the rotation even after a blocked run or a skipped hourly check.
-    try:
-        rows = api("GET", "scan_runs", params={
-            "select":"sources", "sources->rss_retry":"not.is.null",
-            "finished_at":"not.is.null", "order":"finished_at.desc", "limit":"1",
-        })
-        return (rows[0]["sources"] or {}) if rows else {}
-    except Exception as exc:
-        log("Historia rotacji i RSS niedostępna (%s)" % type(exc).__name__)
+    rows = api("GET", "scan_runs", params={
+        "select":"sources,finished_at,status", "sources->rss_retry":"not.is.null",
+        "finished_at":"not.is.null", "order":"finished_at.desc", "limit":"1",
+    })
+    if not rows:
         return {}
+    row = rows[0]
+    state = row["sources"] or {}
+    # Startup failures and a block detected by the separate charter scanner
+    # can have no saved source snapshot. They break recovery, not the incident.
+    if state.get("google_clean_scans") and (
+        row["status"] in {"error","blocked"} or api("GET", "scan_runs", params={
+            "select":"id", "status":"in.(error,blocked)",
+            "finished_at":"gt."+row["finished_at"], "limit":"1",
+        })
+    ):
+        state = {**state, "google_clean_scans":0}
+    return state
+
+
+def google_incident_state(previous, *, unavailable, clean_batch, idle, at):
+    """Keep the original Telegram deduplication key until two clean batches."""
+    incident = previous.get("google_incident_at")
+    if not incident:
+        return (at if unavailable else None), 0
+    clean_scans = previous.get("google_clean_scans", 0)
+    if idle and not unavailable:
+        return incident, clean_scans
+    if not clean_batch or unavailable:
+        return incident, 0
+    if clean_scans >= 1:
+        return None, 0
+    return incident, 1
 
 
 def fetch_all_rows(path, params, page_size=1000):
@@ -2077,11 +2100,13 @@ def run_reserved_scan(remaining=None):
             "partial" if task_errors or source_degraded or source_capacity_reached or runtime_limit_reached
             or completed_tasks < len(all_tasks) else "ok"
         )
-        incident_at = None
-        if not successful_google_tasks and not blocked:
-            incident_at = previous_state.get("google_incident_at")
-            if source_unavailable and not incident_at:
-                incident_at = datetime.now(timezone.utc).isoformat()
+        clean_batch = (not (blocked or sync_errors or source_degraded or source_capacity_reached
+                            or runtime_limit_reached or TARGET_MONITOR_NAME or os.getenv("FAILED_ONLY") == "true")
+                       and 0 < len(tasks) == executed_count == successful_google_tasks == completed_tasks)
+        incident_at, clean_scans = google_incident_state(
+            previous_state, unavailable=source_unavailable, clean_batch=clean_batch,
+            idle=not (tasks or blocked or sync_errors), at=datetime.now(timezone.utc).isoformat(),
+        )
         # Do this only after every queued Google task in this run succeeded.
         # A failed/partial source response must preserve the previous offer
         # state; otherwise one Google outage hides all prices from the default
@@ -2125,6 +2150,7 @@ def run_reserved_scan(remaining=None):
                         "google_errors": failed_google_tasks,
                         "degraded": source_degraded or source_capacity_reached or runtime_limit_reached,
                         "google_incident_at": incident_at,
+                        "google_clean_scans": clean_scans,
                         "google": "blocked" if blocked else "unavailable" if source_unavailable else
                         "partial" if failed_google_tasks or source_capacity_reached else "ok" if successful_google_tasks else "idle",
                         "rss": {name:bool(value.get("ok")) for name,value in rss.FEED_STATUS.items()

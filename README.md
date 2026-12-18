@@ -282,7 +282,9 @@ jak ograniczenie dostępu nawet wtedy, gdy serwer zwraca HTTP 200.
 Po serii błędów odczytu na trzech różnych trasach skaner zachowuje
 pozostałą kolejkę na następny przebieg. Gdy żaden odczyt się nie powiedzie,
 panel pokazuje niedostępność źródła, a administrator otrzymuje jedno ostrzeżenie
-na incydent zamiast maila po każdej próbie. Błąd bazy lub uruchomienia Chrome
+na incydent. Incydent zamykają dopiero dwa kolejne niepuste skany, które poprawnie
+ukończyły wszystkie zaplanowane zapytania Google. Skan pusty lub pominięty nie
+potwierdza powrotu źródła, a nieudana partia zeruje serię. Błąd bazy lub uruchomienia Chrome
 nadal oznacza awarię skanu.
 Jeżeli część tras przejdzie, przebieg kończy się
 statusem `partial`, zapisuje pokrycie kolejki, liczbę błędów i liczbę odłożonych pozycji

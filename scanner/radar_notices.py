@@ -141,7 +141,10 @@ def health(now):
         for admin in admins:
             send(admin["id"],"health:"+problem+":"+incident,
                  "⚠️ Flight Radar · "+detail)
-    api("DELETE","radar_receipts",params={"expires_at":"lt."+now.isoformat()})
+    # Keep one small receipt per source incident/admin so a long outage never
+    # starts sending again simply because the receipt reached its normal TTL.
+    api("DELETE","radar_receipts",params={"expires_at":"lt."+now.isoformat(),
+                                        "notice_key":"not.like.health:source:*"})
 
 
 if __name__=="__main__":
