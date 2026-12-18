@@ -2,9 +2,8 @@
 """
 Źródło Google Flights — nieoficjalne, bez przeglądarki.
 
-Buduje parametr tfs (protobuf) przez fast-flights, pobiera stronę z cookie
-CONSENT=YES+cb (omija unijną ścianę zgody — Google renderuje wtedy wyniki
-po stronie serwera) i parsuje serwerowy payload ds:1 własnym parserem.
+Buduje publiczny link do wyszukiwania. Produkcyjny skaner otwiera go
+w Chrome; lekki parser obsługuje odpowiedzi HTML bez ekranu zgody.
 """
 
 import re
@@ -105,11 +104,13 @@ def _fetch_server(origin, dest, date, seat="business", return_date=None, timeout
     req.add_header("User-Agent", UA)
     req.add_header("Accept", "text/html,application/xhtml+xml")
     req.add_header("Accept-Language", "en-US,en;q=0.9")
-    req.add_header("Cookie", "CONSENT=YES+cb")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = resp.read().decode("utf-8", "ignore")
             status = resp.status
+            redirect_block = google_browser.page_block_reason(resp.geturl())
+            if redirect_block:
+                raise BlockedError("Google: %s; HTTP %s, odczyt HTML" % (redirect_block, status))
     except urllib.error.HTTPError as exc:
         # 409/403/429/503 są traktowane jako blokada lub throttling Google.
         # Nie ponawiamy ich w tym samym przebiegu, żeby nie pogłębiać blokady.

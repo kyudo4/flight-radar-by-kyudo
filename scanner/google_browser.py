@@ -10,6 +10,7 @@ import atexit
 import os
 import re
 import time
+from urllib.parse import urlsplit
 
 
 class BrowserBlockedError(RuntimeError):
@@ -209,8 +210,19 @@ def block_reason(text):
     return None
 
 
+def page_block_reason(url):
+    """Some access restrictions are served as normal HTTP 200 pages."""
+    location = urlsplit(url or "")
+    path = location.path.rstrip("/")
+    if path == "/travel/flights/unsupported":
+        return "unsupported"
+    if path == "/sorry" or path.startswith("/sorry/"):
+        return "access_denied"
+    return None
+
+
 def _check_block(page, body, stage):
-    reason = block_reason(body)
+    reason = page_block_reason(getattr(page, "url", "")) or block_reason(body)
     if not reason and hasattr(page, "main_frame"):
         # A visible challenge is sufficient even with no readable body text.
         challenge = page.locator(
@@ -224,31 +236,28 @@ def _check_block(page, body, stage):
 
 
 def _dismiss_consent(page):
-    """Close Google's current consent interstitial before reading results.
-
-    The legacy ``CONSENT=YES+cb`` cookie is no longer sufficient on every
-    Google edge.  GitHub runners can therefore receive a perfectly valid
-    consent page instead of flight cards.  Prefer the privacy-preserving
-    ``Reject all`` action and keep ``Accept all`` only as a compatibility
-    fallback for layouts that do not expose the reject button.
-    """
+    """Choose the public opt-out button; don't preseed or accept cookies."""
+    interstitial = urlsplit(getattr(page, "url", "")).hostname == "consent.google.com"
     body = _visible_body_text(page)
-    if "before you continue to google" not in body:
+    if not interstitial and "before you continue to google" not in body:
         return False
-    for label in ("Reject all", "Accept all"):
-        try:
-            button = page.get_by_role("button", name=label, exact=True)
-            if not button.count():
-                continue
-            button.first.click(timeout=15000)
-            try:
-                page.wait_for_load_state("domcontentloaded", timeout=15000)
-            except Exception:
-                page.wait_for_timeout(1000)
-            return True
-        except Exception:
-            continue
-    raise BrowserBlockedError("Google: consent (ekran zgody)")
+    reason = block_reason(body)
+    if reason and reason != "consent":
+        raise BrowserBlockedError("Google: %s (ekran zgody)" % reason)
+    try:
+        button = page.get_by_role("button", name="Reject all", exact=True)
+        if not button.count():
+            raise BrowserBlockedError("Google: consent (brak przycisku Odrzuć wszystko)")
+        button.first.click(timeout=15000)
+        if interstitial:
+            page.wait_for_url(re.compile(r"^https://www\.google\.com/"), wait_until="domcontentloaded", timeout=20000)
+        else:
+            page.wait_for_load_state("domcontentloaded", timeout=15000)
+        return True
+    except BrowserBlockedError:
+        raise
+    except Exception as exc:
+        raise BrowserBlockedError("Google: consent (nie zakończono przekierowania)") from exc
 
 
 def _wait_for_cards(page, timeout_ms=25000, *, retry_available=False):
@@ -416,26 +425,16 @@ def _page():
     try:
         _PLAYWRIGHT = sync_playwright().start()
         try:
-            _BROWSER = _PLAYWRIGHT.chromium.launch(
-                channel="chrome",
-                headless=True,
-                args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
-            )
+            _BROWSER = _PLAYWRIGHT.chromium.launch(channel="chrome", headless=True)
         except Exception:
             # Local development may have Playwright Chromium instead of the
             # Chrome channel.  Production runners normally use the first path.
-            _BROWSER = _PLAYWRIGHT.chromium.launch(
-                headless=True,
-                args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
-            )
+            _BROWSER = _PLAYWRIGHT.chromium.launch(headless=True)
         _CONTEXT = _BROWSER.new_context(
             locale="en-US",
             timezone_id="Europe/Warsaw",
             viewport={"width": 1440, "height": 1100},
         )
-        _CONTEXT.add_cookies([{
-            "name": "CONSENT", "value": "YES+cb", "domain": ".google.com", "path": "/",
-        }])
         _PAGE = _CONTEXT.new_page()
         return _PAGE
     except Exception as exc:
@@ -455,6 +454,9 @@ def _load_cards(page, url, returning=False):
             response = page.goto(url, wait_until="domcontentloaded", timeout=45000)
             if getattr(response, "status", None) in {403, 409, 429, 503}:
                 raise BrowserBlockedError("Google: http_status")
+            redirect_block = page_block_reason(getattr(page, "url", ""))
+            if redirect_block:
+                raise BrowserBlockedError("Google: %s (strona docelowa)" % redirect_block)
             _dismiss_consent(page)
             # Wait for the actual cards below; headings also appear on
             # incomplete/error shells and can otherwise waste another 25 s.

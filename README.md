@@ -276,6 +276,9 @@ Po HTTP 429/503 czeka co najmniej 6 h oraz respektuje dłuższe Retry-After.
 Fly4Free PL i The Flight Deal pomagają jedynie wybrać trasę do sprawdzenia.
 Nagłówek nie tworzy zapytania spoza filtrów i nie potwierdza ceny.
 Zapisana blokada Google oznacza ostrzeżenie w Actions i przerwę 6 h.
+Chrome korzysta ze zwykłego ekranu zgody, wybiera „Odrzuć wszystko” i czeka na
+przekierowanie. Strony /sorry i /travel/flights/unsupported są traktowane
+jak ograniczenie dostępu nawet wtedy, gdy serwer zwraca HTTP 200.
 Po serii błędów odczytu na trzech różnych trasach skaner zachowuje
 pozostałą kolejkę na następny przebieg. Gdy żaden odczyt się nie powiedzie,
 panel pokazuje niedostępność źródła, a administrator otrzymuje jedno ostrzeżenie

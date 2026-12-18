@@ -1412,7 +1412,10 @@ class FlightRadarRegressionTests(unittest.TestCase):
                 gflights.fetch_gf("GDN", "KIX", "2026-10-21")
 
     def test_google_captcha_body_is_classified_as_block(self):
-        response = type("CaptchaResponse", (), {"status": 200, "read": lambda self: b"<html>unusual traffic - captcha</html>"})()
+        response = type("CaptchaResponse", (), {
+            "status": 200, "read": lambda self: b"<html>unusual traffic - captcha</html>",
+            "geturl": lambda self: "https://www.google.com/travel/flights",
+        })()
         with patch.dict(gflights.os.environ, {"GOOGLE_BROWSER_FALLBACK": "false"}), \
              patch.object(gflights.urllib.request, "urlopen") as urlopen:
             urlopen.return_value.__enter__.return_value = response

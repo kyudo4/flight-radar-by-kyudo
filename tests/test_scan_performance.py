@@ -2,7 +2,7 @@
 from pathlib import Path
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scanner"))
 import friends_scanner as scanner
@@ -75,6 +75,30 @@ def error_screen(module):
 
 
 class PerformanceTests(unittest.TestCase):
+    def test_http_200_access_page_stops_without_a_retry_or_an_empty_result(self):
+        page = Page()
+        url = "https://www.google.com/travel/flights/unsupported?opaque=not-for-logs"
+        with patch.object(browser, "_QUERY_COUNT", 0), patch.object(browser, "_dismiss_consent") as consent:
+            with self.assertRaisesRegex(browser.BrowserBlockedError, "unsupported") as result:
+                browser._load_cards(page, url)
+        consent.assert_not_called()
+        self.assertEqual(page.visits, 1)
+        self.assertNotIn("not-for-logs", str(result.exception))
+
+    def test_consent_reject_waits_for_google_flights_redirect(self):
+        page = Page()
+        page.url = "https://consent.google.com/c/o"
+        opt_out = Mock()
+        opt_out.count.return_value = 1
+        page.get_by_role = Mock(return_value=opt_out)
+        page.wait_for_url = Mock()
+        with patch.object(browser, "_visible_body_text", return_value=""):
+            self.assertTrue(browser._dismiss_consent(page))
+        page.get_by_role.assert_called_once_with("button", name="Reject all", exact=True)
+        opt_out.first.click.assert_called_once()
+        self.assertTrue(page.wait_for_url.call_args.args[0].search("https://www.google.com/travel/flights"))
+        self.assertFalse(page.wait_for_url.call_args.args[0].search(page.url))
+
     def test_blank_pages_stop_after_two_full_waits_not_as_empty_fares(self):
         page = Page()
         with patch.object(browser, "_QUERY_COUNT", 0), patch.object(browser, "_dismiss_consent"), \
