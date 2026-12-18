@@ -20,6 +20,10 @@ class BrowserCapacityError(RuntimeError):
     """The bounded browser fallback budget for this run has been used."""
 
 
+class BrowserRuntimeError(RuntimeError):
+    """Local browser setup failed, rather than a bad response from Google."""
+
+
 class BrowserParseError(RuntimeError):
     """Chrome loaded the page but no trustworthy flight cards were found."""
 
@@ -30,6 +34,10 @@ class BrowserNoFlightsError(RuntimeError):
 
 class BrowserTransientEmptyError(RuntimeError):
     """Google rendered an empty/error shell that needs a retry."""
+
+
+class BrowserMissingCardsError(BrowserParseError):
+    """No cards and no explicit confirmation of an empty search."""
 
 
 _RUNTIME = None
@@ -122,11 +130,7 @@ def _card_labels(page):
     otherwise valid searches look empty after a harmless UI rollout.
     """
     selectors = (
-        '[aria-label*="Select flight"]',
-        '[aria-label*="Choose flight"]',
-        '[aria-label*="Total duration"][aria-label*="flight with"]',
-        '[aria-label*="Total duration"][aria-label*="Polish zlotys"]',
-        '[aria-label*="Total duration"][aria-label*="PLN"]',
+        '[aria-label*="Select flight" i], [aria-label*="Choose flight" i], [aria-label*="Total duration" i]',
     )
     labels = []
     seen = set()
@@ -158,6 +162,21 @@ def _card_labels(page):
             add(page.locator(selector))
         except Exception:
             continue
+    if not any("total duration" in label.lower() for label in labels):
+        # Some accessible cards expose their full name via aria-labelledby
+        # or on the row rather than in a single aria-label attribute.
+        try:
+            add_names = page.locator(
+                'a[aria-labelledby]:visible, button[aria-labelledby]:visible, '
+                '[role="link"][aria-labelledby]:visible, [role="button"][aria-labelledby]:visible'
+            ).evaluate_all("""nodes => nodes.slice(0,120).map(n =>
+                n.getAttribute('aria-labelledby').split(/\\s+/).map(
+                    id => (n.ownerDocument.getElementById(id)?.textContent || '').trim()
+                ).join(' ')
+            ).filter(name => /total duration/i.test(name))""")
+            labels.extend(name for name in dict.fromkeys(add_names) if name not in seen)
+        except Exception:
+            pass
     return labels
 
 
@@ -283,7 +302,7 @@ def _wait_for_cards(page, timeout_ms=25000, *, retry_available=False):
         if all("total price is unavailable" in label.lower() for label in labels):
             raise BrowserNoFlightsError("Google pokazuje wyłącznie połączenia bez dostępnej ceny")
         raise BrowserParseError("Niepełne karty Google po oczekiwaniu: %s" % labels[0][:320])
-    raise BrowserParseError("Brak kart lotów na stronie po oczekiwaniu")
+    raise BrowserMissingCardsError("Brak kart lotów na stronie po oczekiwaniu")
 
 
 def _pace_navigation():
@@ -393,7 +412,7 @@ def _page():
     try:
         from playwright.sync_api import sync_playwright
     except ImportError as exc:
-        raise BrowserParseError("Brak modułu Playwright dla awaryjnego odczytu Google") from exc
+        raise BrowserRuntimeError("Brak modułu Playwright dla odczytu Google") from exc
     try:
         _PLAYWRIGHT = sync_playwright().start()
         try:
@@ -421,12 +440,13 @@ def _page():
         return _PAGE
     except Exception as exc:
         _close()
-        raise BrowserParseError("Nie udało się uruchomić awaryjnego Chrome: %s" % str(exc)[:160]) from exc
+        raise BrowserRuntimeError("Nie udało się uruchomić Chrome: %s" % type(exc).__name__) from exc
 
 
 def _load_cards(page, url, returning=False):
     """Load cards with bounded retries for Google's slow/consent renders."""
     last_error = None
+    blank_pages = 0
     for attempt in range(3):
         response = None
         try:
@@ -466,12 +486,24 @@ def _load_cards(page, url, returning=False):
             # leave the unprocessed queue items due for the next run.
             raise
         except Exception as exc:
+            if hasattr(page, "is_closed") and page.is_closed():
+                raise BrowserRuntimeError("Chrome zakończył pracę podczas skanu") from exc
             last_error = exc
             try:
                 body = " ".join(page.locator("body").inner_text(timeout=5000).lower().split())
             except Exception:
                 body = ""
             _check_block(page, body, "błąd odczytu")
+            if isinstance(exc, BrowserMissingCardsError):
+                blank_pages += 1
+                if blank_pages >= 2:
+                    phase = "powrót" if returning else "wylot"
+                    # Two full waits with no cards are a source failure, not
+                    # evidence of no fares. Leave the next poll to the queue.
+                    raise BrowserMissingCardsError(
+                        "Dwie strony bez kart lotów (%s; HTTP %s)" %
+                        (phase, getattr(response, "status", None) or "?")
+                    ) from exc
         if attempt < 2:
             # The first post-consent navigation on a cold GitHub runner can
             # need more time for Google's result RPC. Keep this bounded so a

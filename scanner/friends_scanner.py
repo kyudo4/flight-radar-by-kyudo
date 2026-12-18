@@ -362,16 +362,16 @@ def _scan_item_exists(item):
     return bool(api("GET", "monitor_scan_items", params=params))
 
 
-def report_controlled_pause():
-    """Only call after persisting the Google block and preserving the queue."""
-    print("::warning title=Google Flights::Przerwa 6 h po blokadzie. Kolejka zachowana.", flush=True)
+def scanner_warning(flag, message):
+    print("::warning title=Google Flights::" + message, flush=True)
     if os.getenv("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-            print("google_paused=true", file=output)
+            print(flag + "=true", file=output)
 
 
-class ScanSourceRun(RuntimeError):
-    """Oznacza zmianę/awarię formatu źródła, a nie blokadę ruchu."""
+def report_controlled_pause():
+    """Only call after persisting the Google block and preserving the queue."""
+    scanner_warning("google_paused", "Przerwa 6 h po blokadzie. Kolejka zachowana.")
 
 
 class CandidateVerificationDeferred(RuntimeError):
@@ -1912,7 +1912,7 @@ def run_reserved_scan(remaining=None):
                 log(task_errors[-1])
                 source_capacity_reached = True
                 break
-            except Exception as exc:
+            except (gflights.SourceParseError, OSError) as exc:
                 task_errors.append(task_error(task, exc))
                 log("Pominięto zapytanie po błędzie źródła: %s" % task_errors[-1])
                 source_errors_in_row, source_error_routes = record_source_error(
@@ -2001,16 +2001,12 @@ def run_reserved_scan(remaining=None):
                 if not blocked:
                     time.sleep(REQUEST_DELAY_SECONDS)
             pause_until = record_task(task, reports, task_failed, datetime.utcnow())
-            if task_failed:
-                if source_circuit_open(source_errors_in_row, source_error_routes):
-                    warning = "Google: seria błędów źródła; nieudane pozycje odłożono na 1–12 h"
-                    if warning not in task_errors:
-                        task_errors.append(warning)
-                    source_degraded = True
-                    # Do not abort the entire run on parser errors. Each
-                    # failed item is already scheduled for the hourly retry;
-                    # hard Google blocks still use the separate break above.
-            else:
+            stop_source = task_failed and source_circuit_open(source_errors_in_row, source_error_routes)
+            if stop_source:
+                task_errors.insert(0, "Google: seria błędów odczytu na trzech różnych trasach; reszta kolejki zachowana.")
+                log(task_errors[0])
+                source_degraded = True
+            if not task_failed:
                 completed_tasks += 1
                 first_checks += int(any(item in unchecked for item in task["item_ids"]))
                 shared_savings += len(task["item_ids"]) - 1
@@ -2019,6 +2015,8 @@ def run_reserved_scan(remaining=None):
                 task_errors.append("Przerwa po blokadzie Google do %s" % pause_until)
                 log(task_errors[-1])
                 source_degraded = True
+                break
+            if stop_source:
                 break
             if executed_count % PROGRESS_UPDATE_EVERY == 0 or executed_count == len(tasks):
                 update_scan_progress(run["id"], executed_count, offers_count,
@@ -2074,8 +2072,16 @@ def run_reserved_scan(remaining=None):
             log("Nie udało się opróżnić kolejki Telegrama: %s" % str(exc)[:160])
         for monitor in active:
             refresh_monitor_status(monitor["id"])
-        source_unavailable = executed_count > 0 and failed_google_tasks > 0 and successful_google_tasks == 0
-        final_status = "blocked" if blocked else ("error" if source_unavailable else ("partial" if task_errors or source_degraded or source_capacity_reached or runtime_limit_reached or completed_tasks < len(all_tasks) else "ok"))
+        source_unavailable = not blocked and failed_google_tasks > 0 and successful_google_tasks == 0
+        final_status = "blocked" if blocked else (
+            "partial" if task_errors or source_degraded or source_capacity_reached or runtime_limit_reached
+            or completed_tasks < len(all_tasks) else "ok"
+        )
+        incident_at = None
+        if not successful_google_tasks and not blocked:
+            incident_at = previous_state.get("google_incident_at")
+            if source_unavailable and not incident_at:
+                incident_at = datetime.now(timezone.utc).isoformat()
         # Do this only after every queued Google task in this run succeeded.
         # A failed/partial source response must preserve the previous offer
         # state; otherwise one Google outage hides all prices from the default
@@ -2118,7 +2124,8 @@ def run_reserved_scan(remaining=None):
                         "recovery_stage": stage,
                         "google_errors": failed_google_tasks,
                         "degraded": source_degraded or source_capacity_reached or runtime_limit_reached,
-                        "google": "blocked" if blocked else "error" if source_unavailable else
+                        "google_incident_at": incident_at,
+                        "google": "blocked" if blocked else "unavailable" if source_unavailable else
                         "partial" if failed_google_tasks or source_capacity_reached else "ok" if successful_google_tasks else "idle",
                         "rss": {name:bool(value.get("ok")) for name,value in rss.FEED_STATUS.items()
                                 if not value.get("waiting")},
@@ -2141,8 +2148,12 @@ def run_reserved_scan(remaining=None):
         if blocked:
             report_controlled_pause()
             return None
+        if sync_errors:
+            # A failed queue sync is not an upstream outage. Still fail CI.
+            raise RuntimeError("Nie udało się uzgodnić kolejki: " + sync_errors[0])
         if source_unavailable:
-            raise ScanSourceRun("Google zmienił lub zwrócił uszkodzoną strukturę danych; skan został bezpiecznie zatrzymany")
+            scanner_warning("google_unavailable", "Google nie zwrócił czytelnych wyników. Kolejka zachowana; następny skan automatyczny ponowi odczyt.")
+            return None
         if final_status == "partial":
             # A bounded queue is expected to finish over several runs. The
             # partial state is already persisted in scan_runs and failed
@@ -2154,8 +2165,6 @@ def run_reserved_scan(remaining=None):
             return None
         return continuation_budget(attempted, executed_count, completed_tasks, runtime_limit_reached,
                                    source_degraded or source_capacity_reached or bool(sync_errors), limits)
-    except ScanSourceRun:
-        raise
     except Exception as exc:
         api("PATCH", "scan_runs", body={"finished_at": blocked_at or datetime.utcnow().isoformat() + "Z", "query_count": executed_count, "offer_count": offers_count, **scan_progress(len(all_tasks), len(tasks), completed_tasks), "status": "blocked" if blocked else "error", "blocked": blocked, "error": str(exc)[:500]}, params={"id": "eq." + run["id"]})
         raise

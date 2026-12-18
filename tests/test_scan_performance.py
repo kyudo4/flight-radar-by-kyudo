@@ -75,6 +75,32 @@ def error_screen(module):
 
 
 class PerformanceTests(unittest.TestCase):
+    def test_blank_pages_stop_after_two_full_waits_not_as_empty_fares(self):
+        page = Page()
+        with patch.object(browser, "_QUERY_COUNT", 0), patch.object(browser, "_dismiss_consent"), \
+                patch.object(browser, "_visible_body_text", return_value="searching"), \
+                patch.object(browser, "_card_labels", return_value=[]), \
+                patch.object(browser.time, "monotonic", lambda: page.elapsed / 1000):
+            with self.assertRaises(browser.BrowserMissingCardsError):
+                browser._load_cards(page, page.url)
+        self.assertEqual(page.visits, 2)
+        self.assertGreaterEqual(page.elapsed, 50000)
+
+    def test_flight_name_can_be_exposed_via_aria_labelledby(self):
+        class Locator:
+            def count(self): return 0
+            def evaluate_all(self, _): return []
+
+        class NameLocator(Locator):
+            def evaluate_all(self, expression):
+                assert "getElementById" in expression
+                return [OUT, OUT]
+
+        page = Page()
+        page.get_by_role = lambda *_a, **_kw: Locator()
+        page.locator = lambda selector: NameLocator() if "aria-labelledby" in selector else Locator()
+        self.assertEqual(browser._card_labels(page), [OUT])
+
     def test_explicit_error_keeps_three_attempts_and_full_final_wait(self):
         with patch.object(browser, "_EARLY_ERRORS", 0):
             self.assertEqual(error_screen(browser), (3, 38400))

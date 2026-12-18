@@ -123,7 +123,7 @@ jobs:
           RESERVED_RUN_ID: ${{ inputs.reserved_run_id || '' }}
         run: python scanner/friends_scanner.py
       - name: Notify administrator after a failed or paused scan
-        if: (failure() || steps.shared_scan.outputs.google_paused == 'true') && inputs.diagnose_only != true && inputs.source_probe != true
+        if: (failure() || steps.shared_scan.outputs.google_paused == 'true' || steps.shared_scan.outputs.google_unavailable == 'true') && inputs.diagnose_only != true && inputs.source_probe != true
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}

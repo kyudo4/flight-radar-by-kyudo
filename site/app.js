@@ -919,7 +919,7 @@
     const eta = pending === 0 ? "brak zaległości" : !scanAllowed || !Number.isFinite(hours) || hours <= 0 ||
       scans[0]?.status==="error" ? "brak prognozy" : hours < 48 ? "ok. "+hours+" godz." : "ok. "+Math.ceil(hours/24)+" dni";
     const src = stats.sources || {}, timer=stats.timer || {};
-    const sourceLabel = {ok:"działa",running:"trwa odczyt",error:"błąd",blocked:"blokada",partial:"częściowo",idle:"brak zapytań"};
+    const sourceLabel = {ok:"działa",running:"trwa odczyt",error:"błąd",blocked:"blokada",partial:"częściowo",idle:"brak zapytań",unavailable:"brak czytelnej odpowiedzi · kolejka zachowana"};
     const feeds = Object.entries(src.rss||{}).map(([name,ok])=>esc(name)+": "+(ok?"OK":"błąd")).join(" · ");
     const retries = Object.entries(src.rss_retry||{}).map(([name,state])=>esc(name)+": "+
       (state.until*1000>Date.now() ? "najwcześniej "+dateTimeFmt(state.until*1000) : "przy kolejnym skanie")).join(" · ");
@@ -930,7 +930,7 @@
     const incomplete=stats.rows.filter(m=>!m.total||m.recent<m.total).length;
     const failures={};
     for(const run of stats.source_history||[]) {
-      if(["blocked","partial","error"].includes(run.google)) failures["Google Flights"]=(failures["Google Flights"]||0)+1;
+      if(["blocked","partial","error","unavailable"].includes(run.google)) failures["Google Flights"]=(failures["Google Flights"]||0)+1;
       for(const [name,ok] of Object.entries(run.rss||{})) if(ok===false) failures[name]=(failures[name]||0)+1;
     }
     const issues=Object.entries(failures).map(([k,v])=>esc(k)+": "+v).join(" · ");
@@ -1003,7 +1003,7 @@
   const scanErrorDetails = value => value ? `<details class="scan-error-details"><summary>Pokaż szczegóły techniczne</summary><div>${esc(value)}</div></details>` : "";
   async function loadScanStatus() {
     await checkScanPause();
-    const fields = "id,started_at,finished_at,query_count,due_count,due_item_count,total_queue_count,selected_count,failed_count,deferred_count,coverage_percent,standard_limit,first_limit,blocked,offer_count,status,error";
+    const fields = "id,started_at,finished_at,query_count,due_count,due_item_count,total_queue_count,selected_count,failed_count,deferred_count,coverage_percent,standard_limit,first_limit,blocked,offer_count,status,error,google_source:sources->>google";
     let { data, error } = await client.from("scan_runs").select(fields).order("started_at", { ascending: false }).limit(8);
     if (error && /due_count|coverage_percent|column/i.test(error.message || "")) {
       ({ data, error } = await client.from("scan_runs").select("id,started_at,finished_at,query_count,standard_limit,first_limit,blocked,offer_count,status,error").order("started_at", { ascending: false }).limit(8));
@@ -1016,6 +1016,7 @@
     const age = (Date.now()-lastScanTime)/60000;
     const warning = latest?.status === "blocked" && scanAllowed ? "Przerwa minęła. Można wznowić skan." :
       latest?.status === "error" ? "Skan zakończył się błędem. Szczegóły poniżej." :
+      latest?.google_source === "unavailable" ? "Google nie zwrócił czytelnych wyników. Skaner ponowi odczyt automatycznie." :
       ["running","queued"].includes(latest?.status) ? (age > 35 ? "Skan nie zakończył się w ciągu 35 minut." : "") :
       age > 480 ? "Od ponad 8 godzin nie zakończono skanu." :
       latest?.deferred_count > 0 && age > 95 ? "Od ponad 95 minut nie wznowiono zaległej kolejki." : "";

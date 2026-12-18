@@ -323,7 +323,7 @@ def run(catalog_only=False):
             time.sleep(1)
             boards[code] = rainbow.departures(site.read(rainbow.single_url(all_boards[code]["link"])),
                                                all_boards[code], now.astimezone(rainbow.WARSAW).date())
-        except Exception as exc:
+        except (OSError, ValueError) as exc:
             issues.append(code)
             print("Rainbow %s: %s" % (code, str(exc)[:120]), flush=True)
             if isinstance(exc, urllib.error.HTTPError) and exc.code in {403, 429, 503}:
@@ -383,8 +383,10 @@ def run(catalog_only=False):
           (len(arrivals.keys() & boards.keys()), len(fresh_inbound)), flush=True)
     for leg in sorted(fresh_inbound, key=lambda x:x["price"])[:2]:
         print("Bilet do Polski: {origin} → {destination}, {date}, {price} PLN".format(**leg), flush=True)
-    if issues:
+    if issues and not boards:
         raise RuntimeError("Nie udało się odczytać publicznych tablic: " + ", ".join(issues))
+    if issues:
+        print("::warning title=Rainbow::Częściowy odczyt tablic: " + ", ".join(issues), flush=True)
 
 
 if __name__ == "__main__":

@@ -275,8 +275,12 @@ Udany odczyt zeruje licznik. Każdy kanał RSS ma osobną przerwę 1, 2, 4 lub 8
 Po HTTP 429/503 czeka co najmniej 6 h oraz respektuje dłuższe Retry-After.
 Fly4Free PL i The Flight Deal pomagają jedynie wybrać trasę do sprawdzenia.
 Nagłówek nie tworzy zapytania spoza filtrów i nie potwierdza ceny.
-Zapisana blokada Google oznacza ostrzeżenie w Actions, nie awarię. Całkowity
-brak poprawnych odczytów z powodu błędu parsera nadal zgłasza awarię.
+Zapisana blokada Google oznacza ostrzeżenie w Actions i przerwę 6 h.
+Po serii błędów odczytu na trzech różnych trasach skaner zachowuje
+pozostałą kolejkę na następny przebieg. Gdy żaden odczyt się nie powiedzie,
+panel pokazuje niedostępność źródła, a administrator otrzymuje jedno ostrzeżenie
+na incydent zamiast maila po każdej próbie. Błąd bazy lub uruchomienia Chrome
+nadal oznacza awarię skanu.
 Jeżeli część tras przejdzie, przebieg kończy się
 statusem `partial`, zapisuje pokrycie kolejki, liczbę błędów i liczbę odłożonych pozycji
 oraz kończy workflow poprawnie, ponieważ pozostałe pozycje są bezpiecznie zachowane

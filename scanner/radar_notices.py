@@ -114,6 +114,8 @@ def check_health(last,now):
         return "late","Przerwa po blokadzie minęła, ale skan nie ruszył.",True
     if status=="error":
         return "error","Skan zakończył się błędem. Sprawdź szczegóły w panelu administratora.",False
+    if status=="partial" and (last.get("sources") or {}).get("google")=="unavailable":
+        return "source","Google Flights nie zwrócił czytelnych wyników. Zaległe trasy nie zostały usunięte; skaner ponowi odczyt automatycznie.",age>timedelta(minutes=95)
     if status in {"running","queued"}:
         return "stuck","Poprzedni skan nie zakończył się w ciągu 35 minut.",False
     if age > timedelta(minutes=95) and last.get("deferred_count",0):
@@ -124,7 +126,7 @@ def check_health(last,now):
 
 
 def health(now):
-    recent=api("GET","scan_runs",params={"select":"started_at,finished_at,status,deferred_count",
+    recent=api("GET","scan_runs",params={"select":"started_at,finished_at,status,deferred_count,sources",
                  "order":"started_at.desc","limit":"1"})
     last=recent[0] if recent else None
     problem,detail,recover=check_health(last,now)
@@ -133,8 +135,11 @@ def health(now):
             print("recover="+str(recover).lower(),file=out)
     if problem:
         admins=api("GET","profiles",params={"role":"eq.admin","status":"eq.active","select":"id"})
+        incident = (last or {}).get("started_at","missing")
+        if problem == "source":
+            incident = (last["sources"].get("google_incident_at") or incident)
         for admin in admins:
-            send(admin["id"],"health:"+problem+":"+(last or {}).get("started_at","missing"),
+            send(admin["id"],"health:"+problem+":"+incident,
                  "⚠️ Flight Radar · "+detail)
     api("DELETE","radar_receipts",params={"expires_at":"lt."+now.isoformat()})
 

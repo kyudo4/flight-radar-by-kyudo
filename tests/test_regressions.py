@@ -425,12 +425,12 @@ class FlightRadarRegressionTests(unittest.TestCase):
             "",
         )
 
-    def test_scan_fails_when_every_google_query_has_source_error(self):
+    def test_total_google_read_failure_is_reported_as_source_unavailable(self):
         source = (ROOT / "scanner" / "friends_scanner.py").read_text()
         self.assertIn("successful_google_tasks = 0", source)
         self.assertIn("failed_google_tasks = 0", source)
         self.assertIn("successful_google_tasks == 0", source)
-        self.assertIn('"error" if source_unavailable', source)
+        self.assertIn('"unavailable" if source_unavailable', source)
 
     def test_source_error_with_some_successes_is_partial_not_fatal(self):
         source = (ROOT / "scanner" / "friends_scanner.py").read_text()
@@ -1628,7 +1628,7 @@ class FlightRadarRegressionTests(unittest.TestCase):
         self.assertIn("suggestions.onpointerdown = chooseSuggestion", app)
         self.assertIn("event.preventDefault();", app)
         self.assertIn("Zakres dat: maksymalnie 14 dni.", app)
-        self.assertIn('app.js?v=20261216-1', html)
+        self.assertIn('app.js?v=20261218-1', html)
 
     def test_personal_radar_queries_are_explicitly_scoped_to_current_user(self):
         app = (ROOT / "site" / "app.js").read_text()
@@ -1694,7 +1694,7 @@ class FlightRadarRegressionTests(unittest.TestCase):
         source = (ROOT / "scanner" / "friends_scanner.py").read_text()
         self.assertIn("except gflights.BlockedError as exc:", source)
         self.assertIn("Przerwano Google po wykryciu blokady", source)
-        self.assertIn("break\n            except Exception", source)
+        self.assertIn("break\n            except gflights.SourceCapacityError", source)
 
     def test_scan_has_progress_and_runtime_guards(self):
         source = (ROOT / "scanner" / "friends_scanner.py").read_text()
@@ -2025,7 +2025,7 @@ class FlightRadarRegressionTests(unittest.TestCase):
 
     def test_frontend_bumps_script_cache_after_markup_change(self):
         html = (ROOT / "site" / "index.html").read_text()
-        self.assertIn('app.js?v=20261216-1', html)
+        self.assertIn('app.js?v=20261218-1', html)
         self.assertIn('styles.css?v=20261214-1', html)
 
     def test_frontend_uses_bounded_owner_scoped_history_rpc(self):
@@ -2454,8 +2454,8 @@ class FlightRadarRegressionTests(unittest.TestCase):
         source = (ROOT / "scanner" / "friends_scanner.py").read_text()
         self.assertIn("source_degraded = True", source)
         self.assertIn('"partial" if task_errors or source_degraded', source)
-        self.assertIn("raise ScanSourceRun", source)
-        self.assertNotIn('raise ScanSourceRun("Skan częściowy', source)
+        self.assertIn('scanner_warning("google_unavailable"', source)
+        self.assertIn('except (gflights.SourceParseError, OSError)', source)
 
     def test_frontend_and_scanner_have_legacy_database_fallbacks(self):
         app = (ROOT / "site" / "app.js").read_text()

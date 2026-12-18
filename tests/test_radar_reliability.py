@@ -3,7 +3,7 @@ import re
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scanner"))
 import friends_scanner as scanner
@@ -15,6 +15,59 @@ import telegram_delivery as delivery
 
 class RadarTests(unittest.TestCase):
     now = datetime(2026, 12, 12, tzinfo=timezone.utc)
+
+    def test_source_outage_preserves_queue_and_reports_incident_but_runtime_error_fails(self):
+        monitor = {"id":"m","user_id":"u","filters":{}}
+        due = [dict(id=str(i),monitor_id="m",origin="WAW",destination=d,
+                    travel_date="2027-03-01",cabin="economy") for i,d in enumerate(["BKK","FDF","CMB","NRT"])]
+        for error, expected, reads in [
+                (scanner.gflights.RenderedReadExhausted("missing cards"), "partial", 3),
+                (google_browser.BrowserRuntimeError("broken browser install"), "error", 1)]:
+            with self.subTest(error=error):
+                db=Mock(side_effect=lambda method,path,**kw: {
+                    "profiles":[{"id":"u"}],"monitors":[monitor.copy()],
+                    "scan_runs":[{"id":"run"}],
+                }[path])
+                with patch.multiple(scanner, api=db, RESERVED_RUN_ID="", log=Mock(),
+                        sync_monitor_scan_items=Mock(), reconcile_existing_monitor_matches=Mock(return_value=set()),
+                        refresh_monitor_status=Mock(return_value={}), fetch_due_scan_items=Mock(return_value=due),
+                        fetch_scan_queue_summary=Mock(return_value={}),
+                        adaptive_query_limits=Mock(return_value={"standard":4,"first":1,"stage":0}),
+                        previous_scan_state=Mock(return_value={"google_incident_at":"first-error"}),
+                        fetch_preferences=Mock(return_value={}), fetch_task=Mock(side_effect=error),
+                        record_task=Mock(return_value=None), scanner_warning=Mock(),
+                        reconcile_active_monitor_offers=Mock(return_value=(0,[]))), \
+                        patch.object(rss,"collect",return_value=[]), patch.object(delivery,"deliver_pending"), \
+                        patch.object(scanner.time,"sleep"):
+                    if expected == "error":
+                        with self.assertRaises(google_browser.BrowserRuntimeError):
+                            scanner.run_reserved_scan()
+                    else:
+                        self.assertIsNone(scanner.run_reserved_scan())
+                        scanner.scanner_warning.assert_called_once()
+                        self.assertEqual(scanner.record_task.call_count,3)
+                    self.assertEqual(scanner.fetch_task.call_count,reads)
+                result=db.call_args.kwargs["body"]
+                self.assertEqual(result["status"],expected)
+                self.assertEqual(result["deferred_count"],4)
+                self.assertFalse(result["blocked"])
+                if expected=="partial":
+                    self.assertEqual(result["sources"]["google"],"unavailable")
+                    self.assertEqual(result["sources"]["google_incident_at"],"first-error")
+
+    def test_admin_notices_reuse_google_incident_across_runs(self):
+        old="2026-12-11T21:00:00+00:00"
+        def db(method,path,**kwargs):
+            if path=="scan_runs":
+                return [{"status":"partial","finished_at":self.now.isoformat(),"started_at":self.now.isoformat(),
+                         "sources":{"google":"unavailable","google_incident_at":old}}]
+            if path=="profiles":
+                return [{"id":"admin"}]
+            return []
+        with patch.object(notices,"api",side_effect=db),patch.object(notices,"send") as send:
+            notices.health(self.now)
+        self.assertEqual(send.call_args.args[1],"health:source:"+old)
+        self.assertIn("nie zwrócił czytelnych wyników",send.call_args.args[2])
 
     def test_single_slot_batches_resume_rotation_across_runs(self):
         base = dict(origin="WAW", destination="BKK", cabin="first", monitor_id="m")
