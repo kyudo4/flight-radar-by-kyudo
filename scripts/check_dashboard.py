@@ -47,11 +47,11 @@ window.supabase={createClient(){return {
   },
   async rpc(name,p){
     if(name==="radar_source_metrics") return {data:{reserved_day:3,reserved_month:5,
-      account:{limit:250,remaining:248,at:"2026-12-12T10:00:00Z"},
+      account:{limit:250,remaining:248,at:new Date().toISOString()},latest:{serpapi:window.quotaState||"ok"},
       totals:{avia_calls:12,avia_prices:26,avia_signals:2,reconciled:2,errors:0}}};
     if(name==="radar_pilot_admin") return {data:{start:"2026-12-10T12:00:00Z",end:"2026-12-17T12:00:00Z",
       report:{batches:8,incomplete:0,alerts:2,charters:0,scans:3,checked:4,google_ok:1,rainbow:7,rss_ok:8,
-      signals:1,calendar_dates:0,verified:0,requests:0},last:{serpapi:"missing",aviasales:"missing"}}};
+      signals:1,calendar_dates:0,verified:0,requests:0},last:{serpapi:window.quotaState||"ok",aviasales:"missing",match_errors:1}}};
     if(name==="google_scan_pause_until") return {data:window.pauseUntil||null};
     if(name==="radar_route") return {data:p.p_monitor==="round"
       ? [{cabin:"premium-economy",back:"2027-02-02",report:{failed:1}}]
@@ -207,7 +207,8 @@ def run():
             expect(page.locator(".radar-metrics").first).to_contain_text("1/1")
             expect(page.locator(".radar-metrics").last).to_contain_text("ok. 15 godz.")
             expect(page.locator("#adminHealth")).to_contain_text("orientacyjnie do")
-            expect(page.locator("#pilotReport")).to_contain_text("SerpApi: brak klucza")
+            expect(page.locator("#pilotReport")).to_contain_text("SerpApi: działa")
+            expect(page.locator("#pilotReport")).to_contain_text("błędy zapisu dopasowań: 1")
             expect(page.locator("#pilotReport")).to_contain_text("wykorzystano 2 z 250")
             expect(page.locator("#pilotReport")).to_contain_text("3/8 w 24 h")
             expect(page.locator("#adminHealth")).to_contain_text("Bez aktualnych ofert: 0 z 1")
@@ -225,10 +226,13 @@ def run():
                     control.click()
                 assert requests.pop() == {"full_queue_scan":full,"failed_only":failed}
             page.add_init_script("window.pauseUntil=new Date(Date.now()+3600000).toISOString()")
+            page.add_init_script("window.quotaState='not_free'")
             page.add_init_script("window.sourceState={google:'unavailable',google_incident_at:'2026-12-12T11:00:00Z',google_clean_scans:0}")
             page.reload()
             page.locator("#adminTab").click()
             expect(page.locator("#scanPause")).to_contain_text("czas w Polsce")
+            expect(page.locator("#pilotReport")).to_contain_text("plan niepotwierdzony")
+            expect(page.locator("#pilotReport")).not_to_contain_text("wykorzystano 2 z 250")
             expect(page.locator("#adminHealth")).to_contain_text("pełne skany po awarii: 0/2")
             expect(page.locator("#adminHealth")).to_contain_text("brak prognozy")
             expect(page.locator("#adminHealth")).not_to_contain_text("orientacyjnie do")

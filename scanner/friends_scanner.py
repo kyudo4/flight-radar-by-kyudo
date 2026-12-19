@@ -1284,20 +1284,18 @@ def reconcile_existing_monitor_matches(monitor):
     Returning the changed offer ids lets the current scan enqueue an alert
     immediately, even when the source query itself is not due yet.
     """
-    try:
-        result = api("POST", "rpc/reconcile_monitor_offers", body={
-            "p_monitor_id": monitor["id"],
-        })
-    except urllib.error.HTTPError as exc:
-        # Keep older deployments usable until the additive migration is live.
-        if exc.code in {400, 404}:
-            return set()
-        raise
-    if not isinstance(result, dict):
-        return set()
+    result = api("POST", "rpc/reconcile_monitor_offers", body={
+        "p_monitor_id": monitor["id"],
+    })
+    # A missing RPC or an unreadable reply cannot certify an empty outbox.
+    fields = ("new_offer_ids", "reactivated_offer_ids", "pending_offer_ids")
+    if not isinstance(result, dict) or not any(field in result for field in fields):
+        raise ValueError("Brak wyniku kontroli powiadomień")
     ids = set()
-    for key in ("new_offer_ids", "reactivated_offer_ids", "pending_offer_ids"):
-        values = result.get(key) or []
+    for key in fields:
+        values = result.get(key, [])
+        if not isinstance(values, list):
+            raise ValueError("Nieprawidłowa lista dopasowań")
         ids.update(str(value) for value in values if value)
     return ids
 

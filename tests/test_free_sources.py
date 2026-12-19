@@ -1,7 +1,8 @@
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import mock_open, patch
+from urllib.error import HTTPError
 from datetime import date
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scanner"))
@@ -34,6 +35,64 @@ def leg(a,b,day,minutes=700,price=1450):
 
 
 class FreeRadarTests(unittest.TestCase):
+    def test_delivery_step_only_triggered_for_new_outbox_entries(self):
+        baseline=dict(signals=2,requests=3,serpapi="ok",aviasales="ok",queued=1)
+        for count in (0,1):
+            output=mock_open()
+            with patch.dict(free_scan.os.environ,{"GITHUB_OUTPUT":"test-output"}), \
+                 patch.object(free_scan,"activate_missing",return_value=(1,baseline.copy(),{"review"})), \
+                 patch.object(radar,"api",return_value=None),patch.object(radar,"google_scan_paused",return_value=True), \
+                 patch.object(free_scan,"load_scope",return_value=([trip()],{},[])), \
+                 patch.object(radar,"reconcile_existing_monitor_matches",return_value={"one"}), \
+                 patch.object(radar,"fetch_preferences",return_value=[]), \
+                 patch.object(radar,"enqueue_reconciled_alerts",return_value=count), \
+                 patch("builtins.open",output):
+                free_scan.run(review=True)
+            if count:
+                output().write.assert_any_call("deliver=true")
+            else:
+                output.assert_not_called()
+
+    def test_existing_review_claim_is_not_available_twice(self):
+        with patch.object(radar,"api",return_value=[{"stats":{"review_started":True}}]) as db:
+            self.assertIsNone(free_scan.activate_missing(free_scan.datetime.now(free_scan.timezone.utc),True))
+            db.assert_called_once()
+
+    def test_repair_does_not_report_database_errors_as_zero_alerts(self):
+        stats = {}
+        with patch.object(radar,"api",side_effect=[HTTPError("test",400,"missing",None,None),
+                HTTPError("test",404,"missing",None,None),None,{},{"new_offer_ids":"not-list"}]):
+            free_scan.review_matches([trip(str(n)) for n in range(5)],stats)
+        self.assertEqual(stats["reconcile_errors"],5)
+
+    def test_one_owner_failure_does_not_hide_the_best_shared_fare(self):
+        owners = [monitor("old"),monitor("timeout"),monitor("second")]
+        flight = dict(price_pln=1500,stops=1,duration_h=12)
+        stats = {"verified":0}
+        with patch.object(providers,"details",return_value=[dict(flight,price_pln=1900),flight]), \
+             patch.object(radar,"api",side_effect=[[],TimeoutError(),[{"id":"second"}]]), \
+             patch.object(radar,"fetch_preferences",return_value=[]), \
+             patch.object(radar,"fetch_existing",return_value=[]), \
+             patch.object(radar,"process_candidate",return_value=(1,1)) as save:
+            free_scan.verify((*KEY[:3],"","economy"),owners,"test",stats)
+        save.assert_called_once()
+        self.assertEqual(save.call_args.args[0]["id"],"second")
+        self.assertEqual(save.call_args.args[2]["price_pln"],1500)
+        self.assertEqual(stats,dict(serpapi="partial",match_errors=1,verified=1,queued=1))
+
+    def test_recovery_verifies_failed_pair_not_a_cheaper_unrelated_lead(self):
+        alt=("GDN","KIX",*KEY[2:])
+        other=(*KEY[:3],"2027-02-05","economy")
+        owners={KEY:[trip()],other:[trip()],alt:[trip("b")]}
+        with patch.dict(free_scan.os.environ,{"SERPAPI_KEY":"test"}), \
+             patch.object(providers,"calendar_prices",return_value={KEY:1500,other:1000}), \
+             patch.object(free_scan,"publish"),patch.object(free_scan,"verify") as verify:
+            stats={}
+            free_scan.run_serp([],owners,{("A",):{KEY,other},("B",):{alt}},stats,3,{alt:900},False,
+                               {"m":{"failed_keys":[list(KEY)]}})
+            self.assertEqual(stats["strategy"],"recovery")
+            self.assertEqual(verify.call_args.args[0],KEY)
+
     def test_calendar_recovery_waiting_and_exploration(self):
         alt = ("GDN","KIX",*KEY[2:])
         groups={("A",):{KEY},("B",):{alt}}
@@ -161,7 +220,7 @@ class FreeRadarTests(unittest.TestCase):
     def test_plan_and_database_fail_closed(self):
         account=dict(plan_id="free",account_status="Active",plan_monthly_price=0,
                      extra_credits=0,plan_searches_left=200,searches_per_month=250)
-        for override in [dict(plan_id="starter"),dict(plan_monthly_price=25),dict(extra_credits=3),
+        for override in [dict(plan_id="starter"),dict(plan_id="nonfree"),dict(plan_monthly_price=25),dict(extra_credits=3),
                          dict(plan_monthly_price=None),dict(plan_searches_left=1),{}]:
             with patch.object(providers,"get_json",return_value={**account,**override}) as request, \
                  patch.object(radar,"api",return_value=False):
@@ -207,7 +266,7 @@ class FreeRadarTests(unittest.TestCase):
             self.assertEqual(pending,{"serpapi"})
             self.assertTrue(new["calendar_retry"])
             self.assertEqual(new["requests"],1)
-        for change in [dict(calendar_retry=True),dict(calendars=1),dict(requests=2),dict(serpapi="limit")]:
+        for change in [dict(calendar_retry=True),dict(strategy="direct"),dict(calendars=1),dict(requests=2),dict(serpapi="limit")]:
             with patch.object(radar,"api",return_value=[{"stats":dict(stats,**change)}]) as db:
                 self.assertIsNone(free_scan.activate_missing(now))
                 db.assert_called_once()
@@ -230,6 +289,8 @@ class FreeRadarTests(unittest.TestCase):
                 data=[row,dict(row,destination_airport="DMK"),dict(row,price=-10)])):
             self.assertEqual(providers.aviasales("k",("WAW","BKK","2027-01","2027-02"),{KEY}),[(KEY,1500,row)])
         self.assertTrue(providers.fits_cached(trip()["filters"],row,True))
+        for name in (" lo ", "LOT"):
+            self.assertFalse(providers.fits_cached({"excluded_airlines":[name]},dict(row,airline="LO"),True))
         for change in [dict(duration_back=1201),dict(return_transfers=2),dict(transfers=2),dict(duration_to=None)]:
             self.assertFalse(providers.fits_cached(trip()["filters"],{**row,**change},True))
 

@@ -7,7 +7,7 @@ on:
     - cron: "52 0,6,12,18 * * *"
   workflow_dispatch:
   workflow_run:
-    workflows: ["Apply Flight Radar Supabase migrations"]
+    workflows: ["Apply Flight Radar Supabase migrations", "Flight Radar by Kyudo scan"]
     types: [completed]
     branches: [main]
 permissions:
@@ -17,7 +17,15 @@ concurrency:
   cancel-in-progress: false
 jobs:
   sources:
-    if: github.event_name != 'workflow_run' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success')
+    # A scheduled main scan can fill a missed window. Never piggyback on
+    # a manual diagnosis or an untrusted ref. The DB owns the 6 h slot.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.head_repository.full_name == github.repository &&
+        ((github.event.workflow_run.name == 'Apply Flight Radar Supabase migrations' &&
+          github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success') ||
+         (github.event.workflow_run.name == 'Flight Radar by Kyudo scan' &&
+          github.event.workflow_run.event == 'schedule')))
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
@@ -28,9 +36,17 @@ jobs:
           cache: pip
       - run: pip install -r requirements.txt
       - name: Check independent sources
+        id: independent
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           SERPAPI_KEY: ${{ secrets.SERPAPI_KEY }}
           TRAVELPAYOUTS_TOKEN: ${{ secrets.TRAVELPAYOUTS_TOKEN }}
         run: python scanner/free_scan.py
+      - name: Deliver newly queued verified alerts
+        if: steps.independent.outputs.deliver == 'true'
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+        run: python scanner/telegram_delivery.py

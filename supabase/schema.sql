@@ -616,7 +616,7 @@ as $$
                else jsonb_build_array(p_filters ->> 'cabin') end
         ) as cabins(value)
       )
-      and offer.price_pln is not null
+      and offer.price_pln > 0
       and offer.price_pln <= coalesce((p_filters ->> 'budget_pln')::numeric, 0)
       and (nullif(trim(p_filters ->> 'max_duration_h'), '') is null
         or (legs.outbound_duration <> '' and legs.outbound_duration::numeric <= nullif(trim(p_filters ->> 'max_duration_h'), '')::numeric)
@@ -631,8 +631,15 @@ as $$
         from jsonb_array_elements_text(coalesce(p_filters -> 'excluded_airlines', '[]'::jsonb)) as excluded(value)
         where nullif(trim(excluded.value), '') is not null
           and (
-            lower(coalesce(offer.airline_name, '')) like '%' || lower(trim(excluded.value)) || '%'
+            strpos(lower(coalesce(offer.airline_name, '')),lower(trim(excluded.value))) > 0
             or lower(coalesce(offer.airline, '')) = lower(trim(excluded.value))
+            or exists (
+              select from jsonb_array_elements_text(
+                case when jsonb_typeof(offer.raw->'carrier_codes')='array'
+                     then offer.raw->'carrier_codes' else '[]'::jsonb end
+              ) as segment(code)
+              where lower(trim(segment.code)) = lower(trim(excluded.value))
+            )
           )
       )
   );

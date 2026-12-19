@@ -160,15 +160,15 @@ alter table public.user_matches alter column id set default gen_random_uuid(),
 -- Use the real filter function instead of the permissive stub for this
 -- cross-monitor scenario. Restore the rest of the fixtures on rollback.
 begin;
-\ir ../supabase/migrations/20260805000500_alert_delivery_and_filter_integrity.sql
+\ir ../supabase/migrations/20261219000400_shared_offer_carriers.sql
 do $$
 declare u uuid; m uuid; f uuid:=gen_random_uuid(); prefs jsonb; result jsonb;
 begin
  insert into public.flight_offers(id,route,origin,destination,travel_date,return_date,trip_type,
      cabin,price_pln,stops,duration_minutes,raw)
    values(f,'GDN → KIX','GDN','KIX',current_date+10,current_date+24,'round_trip',
-     'ECONOMY',4500,1,1040,'{"return_duration_h":19,"return_stops":1,"round_trip_verified":true}');
- for i in 1..5 loop
+     'ECONOMY',4500,1,1040,'{"return_duration_h":19,"return_stops":1,"round_trip_verified":true,"carrier_codes":["LO","AY"]}');
+ for i in 1..6 loop
    u:=gen_random_uuid(); m:=gen_random_uuid();
    insert into public.profiles(id) values(u);
    insert into public.telegram_connections values(u,'local-test');
@@ -176,6 +176,7 @@ begin
      'from',current_date+9,'to',current_date+11,'return_from',current_date+20,'return_to',current_date+26,
      'cabins',array['ECONOMY'],'max_stops',1,'budget_pln',case when i=3 then 4000 else 5000 end,
      'max_duration_h',case when i=4 then 18 else 20 end);
+   if i=6 then prefs:=prefs||'{"excluded_airlines":[" ay "]}'::jsonb; end if;
    insert into public.monitors(id,user_id,filters,status,created_at)
      values(m,u,prefs,case when i=5 then 'paused' else 'active' end,now()-interval '50 hours');
    result:=public.reconcile_monitor_offers(m);
@@ -189,6 +190,8 @@ begin
  end loop;
  if (select count(distinct user_id) from public.user_matches where offer_id=f)<>2
     then raise exception 'shared offer lost or leaked'; end if;
+ update public.flight_offers set price_pln=0 where id=f;
+ if public.offer_matches_monitor_filters(f,prefs-'excluded_airlines') then raise exception 'zero price'; end if;
 end $$;
 rollback;
 begin;

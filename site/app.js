@@ -417,7 +417,10 @@
     const num=value=>Number.isFinite(+value) && value!=null ? Number(value).toLocaleString("pl-PL") : "—";
     const strategy={rotation:"nowe terminy",recovery:"trasa z błędami",waiting:"monitor bez ofert",
       direct:"weryfikacja wskazówki",signal:"kalendarz dla wskazówki"};
-    const quota=a && a.limit>0 && a.remaining>=0 && a.remaining<=a.limit
+    const confirmed=a && !["not_free","missing"].includes(current.serpapi) &&
+      Number.isInteger(a.limit) && a.limit>0 && Number.isInteger(a.remaining) &&
+      a.remaining>=0 && a.remaining<=a.limit && Date.parse(a.at)>Date.now()-86400000;
+    const quota=confirmed
       ? `<span>Konto: wykorzystano ${num(a.limit-a.remaining)} z ${num(a.limit)} · pozostało ${num(a.remaining)}</span>
         <small>Stan u dostawcy: ${dateTimeFmt(a.at)}</small>`
       : "<small>Brak potwierdzonego odczytu konta.</small>";
@@ -427,7 +430,7 @@
           <span>Skany z odczytem: ${num(g.read)} / ${num(g.scans)}</span>
           <span>Sprawdzenia: ${num(g.checked)} · dopasowania: ${num(g.matches)}</span>
           <small>Wspólne zapytania oszczędziły ${num(g.saved)} dodatkowych sprawdzeń.</small></section>
-        <section><b>SerpApi · Free</b>${quota}
+        <section><b>SerpApi · tylko plan darmowy</b>${quota}
           <span>Próby radaru: ${num(metrics.reserved_day)}/8 w 24 h · ${num(metrics.reserved_month)}/240 w 31 dni</span>
           <span>Wskazówki: ${num(t.calendar_signals)} · potwierdzenia: ${num(t.verified)}</span>
           ${strategy[current.strategy]?"<small>Ostatni wybór: "+esc(strategy[current.strategy])+"</small>":""}
@@ -445,7 +448,8 @@
     try {
       const [{data:p,error},metrics]=await Promise.all([client.rpc("radar_pilot_admin"),
         Promise.resolve(client.rpc("radar_source_metrics")).catch(()=>({data:null}))]);
-      if(error || !p?.report || owner!==user?.id || profile?.role!=="admin") return;
+      if(owner!==user?.id || profile?.role!=="admin" || profile?.status!=="active") return;
+      if(error || !p?.report) throw new Error("Brak bieżącego raportu");
       const r=p.report, last=p.last||{};
       const label=value=>({missing:"brak klucza",idle:"brak tras",ok:"działa",error:"brak odczytu",
         partial:"częściowy odczyt",running:"w trakcie",not_free:"plan niepotwierdzony — wyłączone",paused:"przerwa po blokadzie",
@@ -461,10 +465,14 @@
         <small>Ostatni pomiar źródeł dodatkowych: ${dateTimeFmt(last.at)}</small>
         ${last.combinations!=null?`<span>${+last.monitors} monitorów · ${+last.combinations} kombinacji · ${+last.calendar_groups} grup w kalendarzu (plan, nie wykonane zapytania)</span>`:""}
         <span>SerpApi: ${label(last.serpapi)} · Aviasales: ${label(last.aviasales)}</span>
+        ${last.match_errors || last.reconcile_errors ? `<span class="scan-health-warning">Ostatni pomiar · błędy zapisu dopasowań: ${Number(last.match_errors||0)} · błędy kontroli alertów: ${Number(last.reconcile_errors||0)}</span>` : ""}
+        ${last.at && Date.now()-Date.parse(last.at)>8*3600000 ? '<span class="scan-health-warning">Od ponad 8 godzin nie ma nowego pomiaru źródeł dodatkowych.</span>' : ""}
         <small>Próby wyszukiwania SerpApi w teście: ${+r.requests}.</small>
         ${sourceMetrics(metrics.data)}
         </section>`;
-    } catch { /* Retain the most recent report across a transient outage. */ }
+    } catch {
+      if(owner===user?.id && profile?.role==="admin") $("pilotReport").textContent="Nie udało się odświeżyć raportu źródeł.";
+    }
   }
 
   async function pairMail(enable) {

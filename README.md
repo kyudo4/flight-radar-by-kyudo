@@ -312,6 +312,10 @@ wdrożeniach. Skanowanie dodatkowe pozostaje aktywne. Limity w bazie obowiązuj�
 także przy ręcznym uruchomieniu. Podczas blokady pomijamy SerpApi i Google News.
 Po dodaniu sekretu można ponownie uruchomić `Free radar sources`. W bieżącym
 oknie 6 h uzupełnione zostaną źródła, którym wcześniej brakowało klucza.
+Zakończenie zaplanowanego skanu głównego jest też zapasowym wyzwalaczem
+tego samego okna. Ręczna diagnostyka go nie uruchamia. Jeżeli w niezależnym
+przebiegu dodano alerty do kolejki, krok wysyłki uruchamia się bez czekania
+na osobny harmonogram Telegrama. Odczyt samej wskazówki nie zleca wysyłki.
 Po błędzie pierwszego zapytania kalendarzowego dozwolona jest jedna powtórka
 w ramach tych samych limitów. Pusty kalendarz nie blokuje weryfikacji cen z Aviasales.
 

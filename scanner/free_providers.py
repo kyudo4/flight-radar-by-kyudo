@@ -81,7 +81,12 @@ def fits_cached(f, row, back):
             return False
         if f.get("direct_only") and row[stops] or f.get("max_stops") is not None and row[stops] > f["max_stops"]:
             return False
-    return str(row.get("airline", "")).upper() not in (f.get("excluded_airlines") or [])
+    code = str(row.get("airline") or "").strip().upper()
+    for excluded in f.get("excluded_airlines") or []:
+        name = str(excluded).strip().lower()
+        if name and (name.upper() == code or gflights.AIRLINE_ALIASES.get(name) == code):
+            return False
+    return True
 
 
 class QuotaStop(Exception):
@@ -92,7 +97,8 @@ def account_snapshot(secret, stats):
     account = get_json("https://serpapi.com/account.json", {"api_key": secret})
     if not (str(account.get("account_status")).lower() == "active"
             and account.get("plan_monthly_price") == 0
-            and "free" in (str(account.get("plan_id")) + " " + str(account.get("plan_name"))).lower()
+            and (str(account.get("plan_id")).strip().lower()=="free"
+                 or str(account.get("plan_name")).strip().lower() in {"free","free plan"})
             and positive(account.get("searches_per_month")) and account["searches_per_month"] <= 250
             and account.get("extra_credits") == 0):
         raise QuotaStop("not_free")

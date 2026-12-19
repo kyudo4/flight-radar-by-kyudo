@@ -136,26 +136,40 @@ def verify(k, owners, secret, stats):
     task = dict(origin=a,dest=b,date=day,return_date=back or None,cabin=cabin,
                 trip_type="round_trip" if back else "one_way")
     history, preferences = {}, {}
-    seen = set()
-    for flight in providers.details(secret, stats, k, owners):
+    seen, skipped = set(), set()
+    for flight in sorted(providers.details(secret, stats, k, owners), key=lambda x:x["price_pln"]):
         fingerprint = radar.offer_fingerprint(task, flight)
         if fingerprint in seen:
             continue
         seen.add(fingerprint)
         for m in owners:
-            f = m["filters"]
-            if not radar.budget_ok(flight,f) or not radar.quality(flight,f):
+            mid = m["id"]
+            if mid in skipped:
                 continue
-            if m["id"] not in history:
-                current = radar.api("GET","monitors",params={"id":"eq."+m["id"], "status":"eq.active",
-                    "queue_generation":"eq."+str(m["queue_generation"]), "select":"id"})
-                if not current:
+            try:
+                f = m["filters"]
+                if not radar.budget_ok(flight,f) or not radar.quality(flight,f):
                     continue
-                if m["user_id"] not in preferences:
-                    preferences[m["user_id"]] = radar.fetch_preferences(m["user_id"])
-                history[m["id"]] = radar.fetch_existing(m["id"])
-            count, _ = radar.process_candidate(m, task, flight, history[m["id"]],preferences[m["user_id"]])
-            stats["verified"] += count
+                if mid not in history:
+                    current = radar.api("GET","monitors",params={"id":"eq."+mid, "status":"eq.active",
+                        "queue_generation":"eq."+str(m["queue_generation"]), "select":"id,profiles!inner(status)",
+                        "profiles.status":"eq.active"})
+                    if not current:
+                        skipped.add(mid)
+                        continue
+                    if m["user_id"] not in preferences:
+                        preferences[m["user_id"]] = radar.fetch_preferences(m["user_id"])
+                    history[mid] = radar.fetch_existing(mid)
+                count, queued = radar.process_candidate(m, task, flight, history[mid],preferences[m["user_id"]])
+                stats["verified"] += count
+                stats["queued"] = stats.get("queued",0) + queued
+            except Exception as exc:
+                # Do not let one owner's storage failure suppress other monitors.
+                if mid not in history:
+                    skipped.add(mid)
+                stats["serpapi"] = "partial"
+                stats["match_errors"] = stats.get("match_errors",0) + 1
+                print("Zapis dopasowania:",type(exc).__name__)
 
 
 def group_tag(k):
@@ -177,7 +191,8 @@ def choose_calendar(groups, owners, candidates, ranking, slot, previous):
                 -wait if wait>=24 else 0)
     group = min(rotated(groups,slot,len(groups)),key=rank)
     _, _, no_price, no_error, wait = rank(group)
-    mode = "signal" if not no_price else "recovery" if not no_error else "waiting" if wait else "rotation"
+    mode = ("recovery" if slot % 4 == 3 and not no_error else "signal" if not no_price else
+            "recovery" if not no_error else "waiting" if wait else "rotation")
     return group, mode
 
 
@@ -220,7 +235,13 @@ def run_serp(monitors, owners, groups, stats, slot, candidates, paused, ranking=
                     candidates[k] = min(price, candidates.get(k, price))
         publish(monitors, "calendar", signals, checked, stats)
         if candidates:
-            k = best_lead(candidates, owners, previous)
+            # Keep the verification aligned with the selected calendar.
+            # Only fall back to another route if there is no affordable lead.
+            selected = {k:candidates[k] for k in keys if k in candidates}
+            if mode == "recovery":
+                failed = {tuple(key) for row in (ranking or {}).values() for key in row.get("failed_keys", [])}
+                selected = {k:p for k,p in selected.items() if k in failed} or selected
+            k = best_lead(selected or candidates, owners, previous)
             stats["lead_tag"] = group_tag(k)
             verify(k, owners[k], secret, stats)
     except providers.QuotaStop as e:
@@ -262,7 +283,7 @@ def activate_missing(now, review=False):
              and bool(os.environ.get("SERPAPI_KEY","").strip()))
     if retry:
         pending.add("serpapi")
-    if review and "reconciled" not in stats:
+    if review and "reconciled" not in stats and not stats.get("review_started"):
         pending.add("review")
     if not pending:
         return None
@@ -272,6 +293,8 @@ def activate_missing(now, review=False):
     for name in pending:
         if name == "review":
             params["stats->>reconciled"] = "is.null"
+            params["stats->>review_started"] = "is.null"
+            reserved["review_started"] = True
             continue
         params["stats->>"+name] = "eq."+stats[name]
         reserved[name] = "running"
@@ -296,6 +319,7 @@ def review_matches(monitors, stats):
             print("Kontrola dopasowań:", type(exc).__name__)
     stats["reconciled"] = stats.get("reconciled",0) + sent
     stats["reconcile_errors"] = errors
+    stats.pop("review_started",None)
 
 
 def run(review=False):
@@ -311,6 +335,7 @@ def run(review=False):
             return
         slot, stats, pending = activation
         print("Aktywacja:", ", ".join(sorted(pending)))
+    queued_before = stats.get("queued",0) + stats.get("reconciled",0)
     scope = {"invalid":0}
     monitors, owners, rows = load_scope(scope, now)
     stats.update(scope)
@@ -367,6 +392,11 @@ def run(review=False):
     except Exception:
         stats["rainbow"] = "unknown"
     radar.api("PATCH","radar_batches",params={"slot":"eq."+str(slot)},body={"stats":stats})
+    if stats.get("queued",0) + stats.get("reconciled",0) > queued_before and os.getenv("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            print("deliver=true", file=output)
+    if stats.get("reconcile_errors") or stats.get("match_errors") or "error" in (stats.get("aviasales"),stats.get("serpapi")):
+        print("::warning title=Flight Radar::Niepełny odczyt lub błąd dopasowań. Sprawdź panel źródeł.")
     print("Radar:", {k:v for k,v in stats.items() if k not in {"rss_retry","account","lead_tag","calendar_tag"}})
     print("Test 168 h:", radar.api("GET","radar_pilot",params={"select":"started_at","id":"eq.1"}))
 
