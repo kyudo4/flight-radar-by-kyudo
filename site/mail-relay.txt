@@ -1,0 +1,41 @@
+// Prywatny skrypt – nie udostępniaj. Usługi → Dodaj → Gmail API.
+// W Ustawieniach projektu pokaż appsscript.json i dodaj do niego na najwyższym
+// poziomie listę zakresów (zachowaj wygenerowaną sekcję dependencies):
+// "oauthScopes": ["https://www.googleapis.com/auth/gmail.metadata",
+// "https://www.googleapis.com/auth/script.external_request",
+// "https://www.googleapis.com/auth/script.scriptapp"]
+// Uruchom installRadar tylko raz. Pierwszy odczyt nie wysyła starych powiadomień.
+const radarSecret = "__PAIR__";
+const radarUrl = "__API__";
+const radarPublicKey = "__PUBLIC__";
+
+function installRadar() {
+  const labels = Gmail.Users.Labels.list("me").labels;
+  const label = labels.find(l=>l.name==="FlightRadar");
+  if (!label) throw Error("Utwórz w Gmailu etykietę FlightRadar.");
+  PropertiesService.getUserProperties().setProperty("label", label.id);
+  pollRadar(true);
+  for (const t of ScriptApp.getProjectTriggers()) {
+    if (t.getHandlerFunction()==="pollRadar") ScriptApp.deleteTrigger(t);
+  }
+  ScriptApp.newTrigger("pollRadar").timeBased().everyMinutes(15).create();
+}
+
+function pollRadar(initial) {
+  const state = PropertiesService.getUserProperties();
+  const result = Gmail.Users.Messages.list("me", {
+    labelIds:[state.getProperty("label")], maxResults:1, fields:"messages/id"
+  });
+  const latest = (result.messages || [])[0];
+  if (!latest || state.getProperty("last")===latest.id) return;
+  if (initial !== true) {
+    const hash = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, latest.id)
+      .map(n=>(n & 255).toString(16).padStart(2,"0")).join("");
+    const response = UrlFetchApp.fetch(radarUrl + "/rest/v1/rpc/radar_mail_ping", {
+      method:"post", headers:{apikey:radarPublicKey}, contentType:"application/json",
+      payload:JSON.stringify({p_secret:radarSecret,p_event:hash}),followRedirects:false,muteHttpExceptions:true
+    });
+    if (response.getResponseCode()!==200) return;
+  }
+  state.setProperty("last",latest.id);
+}

@@ -30,7 +30,7 @@
   function hashToken(value) {
     return crypto.subtle.digest("SHA-256", new TextEncoder().encode(value)).then(buf => [...new Uint8Array(buf)].map(x => x.toString(16).padStart(2, "0")).join(""));
   }
-  let overview = {}, activeDay = "", favoritesOnly = false, monitorSerial = 0;
+  let overview = {}, activeDay = "", favoritesOnly = false, monitorSerial = 0, signals = [];
   const fold = value => String(value || "").toLocaleLowerCase("pl-PL").normalize("NFD").replace(/[\u0300-\u036f]/g,"").replaceAll("ł","l");
   const occupied = () => monitors.filter(m=>m.status!=="expired").length;
   const money = n => Number(n).toLocaleString("pl-PL")+" zł";
@@ -202,6 +202,8 @@
         window.FlightCharters.clear(); radarSection = "alerts";
         offers = []; monitors = []; priceHistory = {}; profile = null;
         overview = {}; monitorSerial++; activeDay = ""; favoritesOnly = false;
+        signals=[]; $("signalList").replaceChildren(); show("signalBox",false);
+        $("pilotReport").replaceChildren(); $("pairState").textContent="";
         healthUsers = []; scanHistoryRows = [];
         $("monitorDialog").close();
         ["offerList","monitorList","userList","scanStatus","scanHistory","statusStrip","fareCalendar","adminHealth","offerMonitor","offerCount","deliverySummary"].forEach(id => $(id).replaceChildren());
@@ -257,11 +259,15 @@
     $("favoritesOnly").onclick = () => {favoritesOnly=!favoritesOnly; activeDay=""; loadOffers(true);};
     ["monitorFrom", "monitorTo", "monitorReturnFrom", "monitorReturnTo"].forEach(id => $(id).oninput = () => { updateDateConstraints(); updateMonitorEstimate(); });
     $("refreshButton").onclick = refreshRadar;
+    $("pairMail").onclick=()=>pairMail(true);
+    $("stopMail").onclick=()=>pairMail(false);
     $("loadMoreOffersButton").onclick = () => loadOffers(false);
     ["offerSearch", "offerCabinFilter", "offerStarsFilter", "offerFreshnessFilter", "offerSort"].forEach(id => $(id).oninput = scheduleOffersReload);
   }
 
   function renderBlocked() {
+    signals=[]; $("signalList").replaceChildren(); show("signalBox",false);
+    $("pilotReport").replaceChildren();
     window.FlightCharters.clear(); focusRadarSection("alerts", false);
     const suspended = profile?.status === "suspended";
     const inviteError = profile?.invite_error ? `<span class="status-suspended">${esc(profile.invite_error)}</span>` : "";
@@ -296,6 +302,9 @@
     if (error) throw error;
     if (serial!==monitorSerial || owner!==user?.id) return;
     monitors = data || [];
+    signals=[];
+    renderSignals();
+    loadSignals(serial,owner);
     monitorProgress = {};
     const stats = client.rpc("radar_overview");
     await Promise.all(monitors.filter(m=>m.status==="active").map(async monitor => {
@@ -347,6 +356,93 @@
     return `<details class="scan-error-details"><summary>Pokrycie i powody odrzucenia</summary>
       <p>${summary.join(" · ")}</p><p>Ostatnie wyniki dla każdej kombinacji: pasujące oferty: ${Number(progress.matched||0)}.
       ${reasons ? "Odrzucone oferty: "+reasons+"." : ""} Liczymy pierwszy powód odrzucenia. Dane zbieramy od wdrożenia raportów.</p></details>`;
+  }
+
+  async function loadSignals(serial,owner) {
+    try {
+      const {data,error}=await client.from("radar_signals").select("monitor_id,generation,checked_at,provider,items");
+      if(error || serial!==monitorSerial || owner!==user?.id || profile?.status!=="active") return;
+      signals=data||[];
+      renderSignals();
+    } catch { /* Optional data must not prevent opening the main alert list. */ }
+  }
+
+  function renderSignals() {
+    const target=$("offerMonitor").value, entries=[];
+    if(!favoritesOnly && !$("offerSearch").value.trim() && !Number($("offerStarsFilter").value) && !activeDay
+      && $("offerFreshnessFilter").value!=="stale") {
+      for(const row of signals) {
+        const monitor=monitors.find(m=>m.id===row.monitor_id && m.status==="active" && m.queue_generation===row.generation);
+        if(!monitor || target && target!==monitor.id || !(Date.parse(row.checked_at)>Date.now()-43200000)) continue;
+        for(const item of row.items||[]) {
+          const cabin=item.cabin.toUpperCase().replace("-","_");
+          if($("offerCabinFilter").value && $("offerCabinFilter").value!==cabin) continue;
+          const article=row.provider==="rss";
+          const source=article?item.source:row.provider==="calendar"?"Kalendarz Google · SerpApi":"Aviasales · cena z pamięci wyszukiwarki";
+          if(!article && (!item.day || item.day<isoDate() || !(item.price>0 && item.price<=monitor.filters.budget_pln))) continue;
+          const link=article?item.url:flightSearchUrl(item.origin,item.destination,item.day,item.cabin,item.back);
+          if(!/^https:\/\//.test(link)) continue;
+          const detail=article?esc(item.title):dateFmt(item.day)+(item.back?" → "+dateFmt(item.back):"")+" · "+money(item.price);
+          entries.push(`<article class="health-row">
+            <strong>${esc(monitor.name)} · ${esc(airportLabel(item.origin))} → ${esc(airportLabel(item.destination))}</strong>
+            <span>${detail}</span><small>${esc(source)} · pobrano ${dateTimeFmt(row.checked_at)}</small>
+            <a href="${esc(link)}" target="_blank" rel="noopener noreferrer">${article?"Czytaj artykuł":("Sprawdź w Google · "+esc(CABINS[cabin]))} ↗</a></article>`);
+        }
+      }
+    }
+    $("signalTitle").textContent="Potencjalne okazje ("+entries.length+") · do sprawdzenia";
+    $("signalList").innerHTML=entries.join("");
+    show("signalBox",entries.length>0);
+  }
+
+  async function loadPilot(owner) {
+    try {
+      const {data:p,error}=await client.rpc("radar_pilot_admin");
+      if(error || !p?.report || owner!==user?.id || profile?.role!=="admin") return;
+      const r=p.report, last=p.last||{};
+      const label=value=>({missing:"brak klucza",idle:"brak tras",ok:"działa",error:"brak odczytu",
+        partial:"częściowy odczyt",not_free:"plan niepotwierdzony — wyłączone",paused:"przerwa po blokadzie",
+        paused_or_limit:"przerwa lub limit",limit:"limit darmowy"}[value]||"brak danych");
+      $("pilotReport").innerHTML=`<section class="health-row">
+        <h3>Test źródeł · 7 dni · ${p.complete?"zakończony":"w toku"}</h3>
+        <span>${dateTimeFmt(p.start)} – ${dateTimeFmt(p.end)}</span>
+        <progress value="${Math.max(0,Math.min(1,(Date.now()-Date.parse(p.start))/604800000))}" max="1"></progress>
+        <span>Pomiary: ${+r.batches} · niedokończone: ${+r.incomplete} · alerty lotnicze: ${+r.alerts} · czarterowe: ${+r.charters}</span>
+        <span>Google: ${+r.google_ok} odczytów OK / ${+r.scans} skanów · ${+r.checked} kombinacji z powtórkami</span>
+        <span>Pomiary ze świeżym katalogiem Rainbow: ${+r.rainbow} · z działającym RSS: ${+r.rss_ok}</span>
+        <span>Wskazówki z powtórkami: ${+r.signals} · daty z kalendarza: ${+r.calendar_dates} · potwierdzenia SerpApi: ${+r.verified}</span>
+        <small>Ostatni pomiar źródeł dodatkowych: ${dateTimeFmt(last.at)}</small>
+        ${last.combinations!=null?`<span>${+last.monitors} monitorów · ${+last.combinations} kombinacji · ${+last.calendar_groups} grup w kalendarzu (plan, nie wykonane zapytania)</span>`:""}
+        <span>SerpApi: ${label(last.serpapi)} · Aviasales: ${label(last.aviasales)}</span>
+        <small>Zapytania SerpApi w teście: ${+r.requests}. Limit: 8 w 24 h i 240 w 31 dni.</small>
+        </section>`;
+    } catch { /* Retain the most recent report across a transient outage. */ }
+  }
+
+  async function pairMail(enable) {
+    const owner=user?.id;
+    const state=$("pairState");
+    $("pairMail").disabled=$("stopMail").disabled=true;
+    try {
+      let template;
+      if(enable) {
+        const response=await fetch("./mail-relay.txt",{cache:"no-store"});
+        if(!response.ok) throw Error();
+        template=await response.text();
+        if(!template.includes("__PAIR__")) throw Error();
+      }
+      if(owner!==user?.id || profile?.status!=="active") return;
+      const {data,error}=await client.rpc("radar_pair_mail",{p_enable:enable});
+      if(owner!==user?.id) return;
+      if(error || !data) throw Error();
+      if(!enable){state.textContent="Połączenie odłączone.";return;}
+      const script=template.replace("__PAIR__",data).replace("__API__",cfg.supabaseUrl.replace(/\/$/,"")).replace("__PUBLIC__",cfg.supabaseAnonKey);
+      const a=document.createElement("a");
+      a.href=URL.createObjectURL(new Blob([script],{type:"text/plain"}));
+      a.download="FlightRadar-prywatny.txt"; a.click(); setTimeout(()=>URL.revokeObjectURL(a.href),30000);
+      state.textContent="Skrypt gotowy. Dokończ konfigurację na koncie Google.";
+    } catch { state.textContent="Nie udało się zmienić połączenia."; }
+    finally { $("pairMail").disabled=$("stopMail").disabled=false; }
   }
 
   function routePanel(m) {
@@ -733,6 +829,7 @@
     if(document.hidden || !user || profile?.status!=="active") return;
     if(!$("adminView").classList.contains("hidden") && profile.role==="admin") refreshAdminHealth();
     if(offersLoading) return;
+    renderSignals();
     const cards=$("offerList").querySelectorAll("[data-age]");
     const loaded=new Map(offers.map(m=>[m.id,offerData(m)]));
     for(const span of cards){
@@ -744,10 +841,12 @@
     }
   },30000);
   function scheduleOffersReload() {
+    renderSignals();
     clearTimeout(offerReloadTimer);
     offerReloadTimer = setTimeout(() => loadOffers(true), 250);
   }
   function renderOffers() {
+    renderSignals();
     const query = String($("offerSearch")?.value || "").trim().toLowerCase();
     const cabin = $("offerCabinFilter")?.value || "";
     const minStars = Number($("offerStarsFilter")?.value || 0);
@@ -912,6 +1011,7 @@
     try {
       await loadScanStatus();
       const health=await client.rpc("radar_admin");
+      loadPilot(owner);
       if(user?.id===owner && profile?.role==="admin") renderAdminHealth(healthUsers,health.data,scanHistoryRows);
     } finally { healthBusy=false; }
   }

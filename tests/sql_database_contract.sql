@@ -155,6 +155,31 @@ alter table public.user_matches alter column id set default gen_random_uuid(),
   add column if not exists new_airline boolean default false,
   add unique(user_id,monitor_id,offer_id);
 \ir ../supabase/migrations/20261219000100_recover_pending_alerts.sql
+\ir ../supabase/migrations/20261219000200_free_radar.sql
+begin;
+do $$
+declare u uuid:=gen_random_uuid(); i integer;
+begin
+ if public.start_radar_batch() is null or public.start_radar_batch() is not null then
+    raise exception 'duplicate pilot slot'; end if;
+ if public.finish_radar_pilot() is not null then raise exception 'early report'; end if;
+ for i in 1..8 loop
+    if not public.take_radar_search() then raise exception 'expected free search'; end if;
+ end loop;
+ if public.take_radar_search() then raise exception 'over daily limit'; end if;
+ update public.radar_search_budget set taken_at=now()-interval '2 days';
+ insert into public.radar_search_budget(taken_at) select now()-interval '4 days' from generate_series(1,232);
+ if public.take_radar_search() then raise exception 'over monthly limit'; end if;
+ insert into public.profiles(id,role) values(u,'admin');
+ insert into public.telegram_connections values(u,'test');
+ update public.radar_pilot set started_at=now()-interval '168 hours';
+ if public.finish_radar_pilot()->'report' is null then raise exception 'missing report'; end if;
+ if has_function_privilege('authenticated','public.take_radar_search()','execute')
+    or has_function_privilege('anon','public.radar_pair_mail(boolean)','execute')
+    or has_table_privilege('authenticated','public.radar_batches','select')
+    or has_table_privilege('anon','public.radar_signals','select') then raise exception 'pilot access'; end if;
+end $$;
+rollback;
 begin;
 do $$
 declare u uuid:=gen_random_uuid(); m uuid:=gen_random_uuid(); f uuid:=gen_random_uuid();
@@ -305,6 +330,8 @@ create or replace function auth.uid() returns uuid language sql stable as $$
 $$;
 grant usage on schema auth to authenticated;
 grant select on public.monitors, public.profiles to authenticated;
+insert into public.radar_signals(monitor_id,generation,provider,items) values
+ ('10000000-0000-0000-0000-000000000001',0,'rss','[]');
 insert into public.monitor_charters values
  ('10000000-0000-0000-0000-000000000001',0,now(),false,'[]');
 insert into public.charter_catalog(id,checked_at,destinations) values (1,now(),'[]');
@@ -321,16 +348,31 @@ set local test.charter_uid = '00000000-0000-0000-0000-000000000001';
 do $$ begin
   if (select count(*) from public.monitor_charters) <> 1 or (select count(*) from public.charter_catalog) <> 1
   then raise exception 'current charter batch hidden from its owner'; end if;
+  if (select count(*) from public.radar_signals)<>1 then raise exception 'missing signals'; end if;
+  if public.radar_pilot_admin() is not null then raise exception 'private pilot'; end if;
   if has_table_privilege('authenticated','public.monitor_charters','INSERT') or
      has_table_privilege('anon','public.charter_catalog','SELECT')
   then raise exception 'unexpected charter table privileges'; end if;
 end $$;
 reset role;
+do $$
+declare k text:=public.radar_pair_mail(true);
+begin
+  if length(k) is distinct from 72 then raise exception 'pairing'; end if;
+  if not public.radar_mail_ping(k,repeat('c',64)) or public.radar_mail_ping(k,repeat('c',64))
+     or public.radar_mail_ping(repeat('x',72),repeat('c',64)) then raise exception 'mail duplicate'; end if;
+  insert into public.telegram_connections values (auth.uid(),'123');
+  if (select count(*) from public.claim_radar_mail())<>1 then raise exception 'no bell'; end if;
+  if exists(select from public.claim_radar_mail()) then raise exception 'repeated bell'; end if;
+  perform public.radar_pair_mail(false);
+  if public.radar_mail_ping(k,repeat('d',64)) then raise exception 'revoked bell'; end if;
+end $$;
 insert into public.profiles(id) values ('00000000-0000-0000-0000-000000000002');
 set local role authenticated;
 set local test.charter_uid = '00000000-0000-0000-0000-000000000002';
 do $$ begin
   if exists(select from public.monitor_charters) then raise exception 'foreign monitor visible'; end if;
+  if exists(select from public.radar_signals) then raise exception 'foreign signals'; end if;
 end $$;
 reset role;
 update public.monitors set queue_generation=1;
@@ -340,6 +382,7 @@ set local test.charter_uid = '00000000-0000-0000-0000-000000000001';
 do $$ begin
   if exists(select from public.monitor_charters) or exists(select from public.charter_catalog)
   then raise exception 'stale catalog or old monitor settings visible'; end if;
+  if exists(select from public.radar_signals) then raise exception 'prior generation signals'; end if;
 end $$;
 rollback;
 

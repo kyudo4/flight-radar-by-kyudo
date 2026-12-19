@@ -302,6 +302,34 @@ której nie udało się odczytać. Twarda blokada Google nadal zatrzymuje
 kolektor natychmiast, żeby nie pogłębiać blokady. Skaner nie ocenia ani nie wysyła
 ofert, jeżeli nie może odczytać profilu preferencji użytkownika.
 
+## Źródła dodatkowe i 7-dniowy test
+
+Workflow `free-sources.yml` działa niezależnie od skanera Google. Pierwsze
+uruchomienie po migracji 20261219000200 otwiera okno 168 h w bazie.
+Raport w Panelu Admina oraz jedna wiadomość po zamknięciu okna przy najbliższym
+cyklicznym uruchomieniu Telegram delivery. Pomiar nie resetuje się przy kolejnych
+wdrożeniach. Skanowanie dodatkowe pozostaje aktywne. Limity w bazie obowiązują
+także przy ręcznym uruchomieniu. Podczas blokady pomijamy SerpApi i Google News.
+
+Bez kluczy działają dotychczasowe źródła, dodatkowo osobny odczyt kanałów RSS
+i panel podpowiedzi. Opcjonalne sekrety GitHub Actions (nigdy w site/config.js):
+
+- `TRAVELPAYOUTS_TOKEN`: Aviasales **Data API**, nie Live Search. Ceny
+  orientacyjne dla Economy, lotniska i daty sprawdzane po obu stronach.
+- `SERPAPI_KEY`: wyłącznie dedykowany plan Free bez płatnych kredytów.
+  Sprawdzamy konto przed każdym wyszukiwaniem. Maksymalnie 8 na 24 h i 240
+  na 31 dni, łącznie dla wszystkich monitorów i ponowień. Jeden kalendarz
+  w rotacji co 6 h; pełna weryfikacja wybranego terminu to dodatkowe
+  zapytania. Nie jest to pełne pokrycie. Brak danych nie jest brakiem lotów.
+
+Artykuły i wstępne ceny wygasają po 12 h od odczytu. Nie zmieniają pokrycia
+kolejki. Potwierdzone odczyty trasy mogą uruchomić zwykłą wysyłkę.
+Google „Monitoruj ceny” wymaga aktywacji na własnym koncie. Opcjonalny
+przekaźnik Gmail w Moich monitorach wymaga prywatnego projektu Apps Script
+z usługą Gmail API i zakresami z nagłówka pobranego pliku. Filtr na własnej
+skrzynce powinien oznaczać wyłącznie nowe maile o lotach etykietą FlightRadar.
+Używamy tylko powiadomienia o zmianie, bez kopiowania poczty i bez odczytu ceny.
+
 ## Testy lokalne
 
 Uruchom `python -m unittest discover -s tests -v`. GitHub Actions wykonuje ten sam

@@ -1,0 +1,139 @@
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from datetime import date
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scanner"))
+import free_providers as providers
+import free_scan
+import friends_scanner as radar
+import radar_notices
+import rss
+
+
+def monitor(ident="m", **filters):
+    f = dict(origins=["WAW"],destinations=["BKK"],cabins=["ECONOMY"],
+             to="2027-01-14",budget_pln=2000,max_stops=1,max_duration_h=20)
+    f["from"]="2027-01-01"
+    return dict(id=ident,user_id="owner",queue_generation=3,filters={**f, **filters})
+
+
+def trip(ident="m", **filters):
+    return monitor(ident,trip_type="round_trip",return_from="2027-02-01",return_to="2027-02-14",**filters)
+
+
+KEY = ("WAW","BKK","2027-01-01","2027-02-01","economy")
+
+
+def leg(a,b,day,minutes=700,price=1450):
+    return dict(total_duration=minutes,price=price,departure_token="choice",
+                flights=[dict(departure_airport=dict(id=a,time=day+" 12:45"),
+                              arrival_airport=dict(id=b),airline="Test",duration=minutes,
+                              flight_number="FR 123",travel_class="Economy")])
+
+
+class FreeRadarTests(unittest.TestCase):
+    def test_batch_size_and_shared_monitors(self):
+        for m,count,total in [(monitor(),1,14),(trip(),14,196)]:
+            rows=radar.monitor_combinations(m,date(2027,1,1))
+            calendar,avia=providers.group_queries(rows+rows)
+            self.assertEqual(len(calendar),count)
+            self.assertEqual(sum(map(len,calendar.values())),total)
+            self.assertEqual(len(avia),1)
+
+    def test_calendar_keeps_requested_pairs_only(self):
+        keys={KEY,(*KEY[:3],"2027-02-07","economy")}
+        sample=dict(outbound_date=KEY[2],return_date=KEY[3],price=1300)
+        data={"prices":[sample,dict(sample,price=0),dict(sample,return_date="2027-02-02")]}
+        stats=dict(calendars=0,dates=0)
+        with patch.object(providers,"search",return_value=data) as lookup:
+            self.assertEqual(providers.calendar_prices("k",stats,keys,1),{KEY:1300})
+            self.assertEqual(stats["dates"],1)
+            args=lookup.call_args.args[-1]
+            self.assertEqual(args["fixed_outbound_date"],"true")
+            self.assertEqual(args["date_range_end"],"2027-02-07")
+            self.assertEqual(args["stops"],2)
+
+    def test_plan_and_database_fail_closed(self):
+        account=dict(plan_id="free",account_status="Active",plan_monthly_price=0,
+                     extra_credits=0,plan_searches_left=200,searches_per_month=250)
+        for override in [dict(plan_id="starter"),dict(plan_monthly_price=25),dict(extra_credits=3),
+                         dict(plan_monthly_price=None),dict(plan_searches_left=1),{}]:
+            with patch.object(providers,"get_json",return_value={**account,**override}) as request, \
+                 patch.object(radar,"api",return_value=False):
+                with self.assertRaises(providers.QuotaStop):
+                    providers.search("k",{"requests":0},{})
+                request.assert_called_once()
+
+    def test_wrong_currency(self):
+        account=dict(plan_id="free",account_status="Active",plan_monthly_price=0,
+                     extra_credits=0,plan_searches_left=200,searches_per_month=250)
+        with patch.object(providers,"get_json",side_effect=[account,dict(search_metadata={"status":"Success"},
+                search_parameters={"currency":"USD"})]), patch.object(radar,"api",return_value=True):
+            with self.assertRaises(ValueError):
+                providers.search("k",{"requests":0},{})
+        with patch.object(providers,"get_json",return_value=dict(success=True,data=[],currency="rub")):
+            with self.assertRaises(ValueError):
+                providers.aviasales("k",("WAW","BKK","2027-01","2027-02"),{KEY})
+
+    def test_cache_not_confirmation(self):
+        row=dict(origin_airport="WAW",destination_airport="BKK",departure_at=KEY[2],return_at=KEY[3],
+                 transfers=1,return_transfers=1,duration_to=1000,duration_back=1199,price=1500)
+        with patch.object(providers,"get_json",return_value=dict(success=True,currency="pln",
+                data=[row,dict(row,destination_airport="DMK"),dict(row,price=-10)])):
+            self.assertEqual(providers.aviasales("k",("WAW","BKK","2027-01","2027-02"),{KEY}),[(KEY,1500,row)])
+        self.assertTrue(providers.fits_cached(trip()["filters"],row,True))
+        for change in [dict(duration_back=1201),dict(return_transfers=2),dict(transfers=2),dict(duration_to=None)]:
+            self.assertFalse(providers.fits_cached(trip()["filters"],{**row,**change},True))
+
+    def test_confirm_return_for_each_owner(self):
+        outbound=leg(KEY[0],KEY[1],KEY[2])
+        inbound=leg(KEY[1],KEY[0],KEY[3],minutes=1150,price=1900)
+        monitors=[trip(direct_only=True),trip("short",max_duration_h=18),trip("tight",budget_pln=1500)]
+        stats=dict(verified=0)
+        with patch.object(providers,"search",side_effect=[{"best_flights":[outbound]}, {"other_flights":[inbound]}]) as req, \
+             patch.object(radar,"api",return_value=[{"id":"m"}]), patch.object(radar,"fetch_existing",return_value=[]), \
+             patch.object(radar,"process_candidate",return_value=(1,0)) as process:
+            free_scan.verify(KEY,monitors,"k",stats)
+            self.assertEqual(req.call_args.args[-1]["departure_token"],"choice")
+            process.assert_called_once()
+            m,t,f=process.call_args.args[:3]
+            self.assertEqual(m["id"],"m")
+            self.assertEqual(f["price_pln"],1900)
+            self.assertTrue(f["round_trip_verified"])
+            self.assertNotIn("choice",str(f))
+            self.assertEqual(radar.offer_payload(t,f)["verification_status"],"verified")
+
+    def test_bad_legs_never_confirm(self):
+        out=leg(KEY[0],KEY[1],KEY[2])
+        bad_class=leg(KEY[1],KEY[0],KEY[3])
+        bad_class["flights"][0]["travel_class"]="First"
+        for back in [{},bad_class,leg(KEY[1],"GDN",KEY[3]),leg(KEY[1],"WAW",KEY[2])]:
+            with patch.object(providers,"search",side_effect=[{"best_flights":[out]},{"best_flights":[back]}]):
+                self.assertEqual(list(providers.details("k",{},KEY,[trip()])),[])
+
+    def test_no_accounts_during_block(self):
+        item=radar.monitor_combinations(monitor(),date(2027,1,1))[0]
+        owners={providers.key(item):[monitor()]}
+        stats={"signals":0}
+        with patch.dict(free_scan.os.environ,{},clear=True),patch.object(providers,"get_json") as external, \
+             patch.object(radar,"api") as db:
+            free_scan.run_avia([monitor()],owners,{},stats,1,{})
+            free_scan.run_serp([monitor()],owners,{},stats,1,{},True)
+            self.assertEqual((stats["aviasales"],stats["serpapi"]),("missing","missing"))
+            external.assert_not_called()
+            db.assert_not_called()
+        def news(retries,now,feeds):
+            self.assertFalse(any("news.google.com" in f["url"] for f in feeds))
+            rss.FEED_STATUS["A"]={"ok":True}
+            return [dict(title="Flight Warsaw to Bangkok 1000 PLN",source="A",link="https://www.fly4free.pl/ok")]
+        with patch.object(rss,"read_feeds",side_effect=news),patch.object(radar,"api") as db:
+            free_scan.run_news([monitor()],[item],owners,stats,{},True)
+            self.assertEqual(db.call_args.args[1],"radar_signals")
+            self.assertEqual(stats["signals"],1)
+
+    def test_report_not_before_end(self):
+        with patch.object(radar_notices,"api",return_value=None),patch.object(radar_notices,"send") as send:
+            radar_notices.pilot_report()
+            send.assert_not_called()

@@ -166,9 +166,43 @@ def health(now):
                                         "notice_key":"not.like.health:source:*"})
 
 
+def pilot_report():
+    result = api("POST","rpc/finish_radar_pilot",body={})
+    if not result:
+        return
+    r = result["report"]
+    text = ("📊 <b>Flight Radar · wynik testu 7 dni</b>\n"
+            "Pomiary: {batches}, niedokończone: {incomplete}\n"
+            "Google: zakończonych skanów {scans}, odczyt OK {google_ok}, blokady i błędy {google_bad}. "
+            "Sprawdzone kombinacje z powtórkami: {checked}.\n"
+            "Pomiary z działającym RSS: {rss_ok}, ze świeżym katalogiem Rainbow: {rainbow}.\n"
+            "Aviasales: {avia_ok} pomiarów z danymi API. Kalendarz: {calendar_ok}, terminów: {calendar_dates}. "
+            "Zapytania SerpApi: {requests}. Pomiary bez kluczy: Aviasales {avia_missing}, SerpApi {serp_missing}.\n"
+            "Podpowiedzi z powtórkami: {signals}. Potwierdzone dopasowania SerpApi: {verified}.\n"
+            "Telegram: {alerts} alertów lotniczych, {charters} powiadomień czarterowych.\n"
+            "Brak danych nie oznacza braku lotów.").format(**r)
+    for admin in api("GET","profiles",params={"role":"eq.admin","status":"eq.active","select":"id"}):
+        send(admin["id"], "pilot:free:v1", text)
+
+
+def mail_notifications():
+    for row in api("POST","rpc/claim_radar_mail",body={}):
+        result = telegram("sendMessage", {"chat_id":row["chat"],
+            "text":"📨 Loty Google · Masz nowe powiadomienie w Gmailu. To sygnał do sprawdzenia, nie potwierdzona oferta radaru."})
+        if result and result.get("ok"):
+            api("PATCH","radar_mail_relay",body={"pending_at":None},
+                params={"user_id":"eq."+row["owner_id"],"last_event":"eq."+row["event_id"],"select":"user_id"})
+
+
 if __name__=="__main__":
     now=datetime.now(timezone.utc)
     if "--charters" in sys.argv:
         charters(now)
+    elif "--extras" in sys.argv:
+        for action in (pilot_report, mail_notifications):
+            try:
+                action()
+            except Exception as exc:
+                print("Opcjonalne powiadomienie odłożone:", action.__name__, type(exc).__name__)
     else:
         health(now)

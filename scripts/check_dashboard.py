@@ -15,7 +15,10 @@ window.testQueries=[];
 window.supabase={createClient(){return {
   auth:{getSession:async()=>({data:{session:{user:{id:"owner"},access_token:"test"}}}),onAuthStateChange:()=>{}},
   from(table){
-    const data={profiles:{status:"active",role:window.testAdmin?"admin":"user"},scan_runs:[],monitors:[{id:"m",name:"Tajlandia",
+    const data={profiles:{status:"active",role:window.testAdmin?"admin":"user"},scan_runs:[],
+      radar_signals:[0,1].map(generation=>({monitor_id:"m",generation,checked_at:new Date().toISOString(),
+        provider:"calendar",items:[{origin:"WAW",destination:"HKT",cabin:"economy",day:"2027-01-30",price:1250}]})),
+      monitors:[{id:"m",name:"Tajlandia",queue_generation:1,
       status:"active",filters:{origins:["WAW"],destinations:["HKT"],from:"2027-01-30",to:"2027-01-30",
       cabins:["ECONOMY"],max_stops:1,budget_pln:2000}}],
       charter_catalog:{destinations:[{destination:"BKK",from_pln:800,link:"https://r.pl/bilety-czarterowe",examples:[
@@ -43,6 +46,9 @@ window.supabase={createClient(){return {
       then(ok,err){return Promise.resolve({data:data[table],error:null}).then(ok,err)}}; return q;
   },
   async rpc(name,p){
+    if(name==="radar_pilot_admin") return {data:{start:"2026-12-10T12:00:00Z",end:"2026-12-17T12:00:00Z",
+      report:{batches:8,incomplete:0,alerts:2,charters:0,scans:3,checked:4,google_ok:1,rainbow:7,rss_ok:8,
+      signals:1,calendar_dates:0,verified:0,requests:0},last:{serpapi:"missing",aviasales:"missing"}}};
     if(name==="google_scan_pause_until") return {data:window.pauseUntil||null};
     if(name==="radar_route") return {data:p.p_monitor==="round"
       ? [{cabin:"premium-economy",back:"2027-02-02",report:{failed:1}}]
@@ -91,7 +97,13 @@ def run():
             page.goto("https://radar.test/")
             search=page.locator("#offerSearch")
             expect(page.locator("#offerList")).to_contain_text("Nie ma ofert")
+            expect(page.locator("#signalTitle")).to_contain_text("Potencjalne okazje (1)")
+            page.locator("#signalTitle").click()
+            expect(page.locator("#signalList a")).to_have_attribute("href",gflights.build_url(
+                "WAW","HKT","2027-01-30","economy").replace("hl=en","hl=pl"))
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             search.fill("Bangkok")
+            expect(page.locator("#signalBox")).to_be_hidden()
             expect(page.locator("html")).to_have_attribute("data-last-query","Bangkok")
             search.fill("GDN")
             page.wait_for_timeout(350)
@@ -189,8 +201,10 @@ def run():
             expect(page.locator("#adminHealth")).to_contain_text("pierwsze sprawdzenia: 3 · odświeżenia: 2")
             expect(page.locator(".radar-metrics").first).to_contain_text("1/1")
             expect(page.locator(".radar-metrics").last).to_contain_text("ok. 15 godz.")
-            expect(page.locator(".health-row")).to_contain_text("62,5%")
-            expect(page.locator(".health-row progress")).to_have_attribute("value","5")
+            expect(page.locator("#pilotReport")).to_contain_text("SerpApi: brak klucza")
+            expect(page.locator("#pilotReport")).not_to_contain_text("NaN")
+            expect(page.locator("#adminHealth .health-row")).to_contain_text("62,5%")
+            expect(page.locator("#adminHealth .health-row progress")).to_have_attribute("value","5")
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             expect(page.locator("#scanUpgrade")).to_be_visible(visible=not enabled)
             for button, full, failed in (("scanDueButton",False,False),("scanErrorsButton",False,True),("scanFullButton",True,False)):

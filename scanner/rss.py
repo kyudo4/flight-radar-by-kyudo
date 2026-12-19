@@ -217,10 +217,10 @@ def premium_price(text):
     return value if distance <= 120 else None
 
 
-def read_feeds(retries, now):
+def read_feeds(retries, now, feeds=None):
     """Keep independent cooldowns across runs. Only fetch sources due now."""
     ready = []
-    for feed in FEEDS:
+    for feed in FEEDS if feeds is None else feeds:
         name = feed["name"]
         wait = retries.get(name, {})
         if wait.get("until", 0) > now.timestamp():

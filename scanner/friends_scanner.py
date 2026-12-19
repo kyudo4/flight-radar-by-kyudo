@@ -933,7 +933,8 @@ def quality(flight, filters, allow_unverified=False):
     excluded = [str(x).strip().casefold() for x in filters.get("excluded_airlines") or []]
     name = (flight.get("airline_name") or "").casefold()
     code = (flight.get("airline") or "").casefold()
-    return not any(x and (x in name or x == code) for x in excluded)
+    codes = {code, *(str(c).casefold() for c in flight.get("carrier_codes") or [])}
+    return not any(x and (x in name or x in codes) for x in excluded)
 
 
 def budget_ok(flight, filters):
@@ -1751,6 +1752,16 @@ def process_candidate(monitor, task, flight, previous=None, preferences=None, ma
     return 1, sent
 
 
+def dated_hints(active_by_id):
+    rows = api("GET", "radar_signals", params={"provider":"in.(calendar,aviasales)",
+        "select":"monitor_id,generation,items",
+        "checked_at":"gt."+(datetime.now(timezone.utc)-timedelta(hours=12)).isoformat()})
+    return {(r["monitor_id"],x["origin"],x["destination"],x["day"],x.get("back") or "",x["cabin"])
+            for r in rows if r["monitor_id"] in active_by_id
+            and r["generation"] == active_by_id[r["monitor_id"]].get("queue_generation")
+            for x in r["items"]}
+
+
 def run_reserved_scan(remaining=None):
     now = datetime.utcnow()
     if RESERVED_RUN_ID:
@@ -1818,11 +1829,20 @@ def run_reserved_scan(remaining=None):
             log("Brak wskazówek RSS (%s); zachowuję kolejność monitora" % type(exc).__name__)
             rss.FEED_STATUS["Wskazówki"] = {"ok":False, "error":type(exc).__name__}
             records = []
+    price_hints = set()
+    if all_due_items and os.getenv("USE_DATED_HINTS") == "true":
+        try:
+            price_hints = dated_hints(active_by_id)
+        except Exception as exc:
+            log("Brak dodatkowych cen orientacyjnych: "+type(exc).__name__)
     for item in all_due_items:
         owner = active_by_id[item["monitor_id"]]
         item["user_id"] = owner["user_id"]
         item["_monitor_checked"] = owner.get("last_scanned_at")
         item["_hint"] = (item["origin"], item["destination"], item["cabin"]) in hints
+        if (item["monitor_id"], item["origin"], item["destination"], item["travel_date"],
+                item.get("return_date") or "", item["cabin"]) in price_hints:
+            item["_hint"] = True
         item["_first_read"] = not owner.get("last_scanned_at") and not item.get("last_scanned_at")
     if os.getenv("WATCHDOG") == "true" or os.getenv("GITHUB_EVENT_NAME") == "schedule":
         limits = {"standard":min(16,limits["standard"]), "first":min(3,limits["first"])}
