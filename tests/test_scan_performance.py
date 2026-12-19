@@ -75,6 +75,35 @@ def error_screen(module):
 
 
 class PerformanceTests(unittest.TestCase):
+    def test_recovery_probe_one_full_wait_no_duplicate_or_fake_no_flights(self):
+        page = Page()
+        with patch.object(browser, "_QUERY_COUNT", 0), patch.object(browser, "_dismiss_consent"), \
+                patch.object(browser, "_page", return_value=page), \
+                patch.object(browser, "_visible_body_text", return_value="loading private text"), \
+                patch.object(browser, "_card_labels", return_value=[]), \
+                patch.dict(scanner.os.environ, {"GOOGLE_RENDERED_FIRST":"true"}), \
+                patch.object(browser.time, "monotonic", lambda: page.elapsed / 1000):
+            with self.assertRaises(scanner.gflights.EmptyResultsPage) as exc:
+                scanner.fetch_task(dict(TASK, probe=True))
+            self.assertNotIn("private", str(exc.exception))
+            self.assertEqual(page.visits, 1)
+            self.assertEqual(page.elapsed, 25000)
+
+    def test_partial_http_200_shell_does_not_hide_throttled_flight_results(self):
+        response = Mock(status=429, url="https://www.google.com/travel/flights/data?private=1")
+        response.request.resource_type = "xhr"
+        self.assertEqual(browser._response_block(response), "http_429_xhr")
+        response.request.resource_type = "image"
+        self.assertIsNone(browser._response_block(response))
+        response.request.resource_type = "fetch"
+        response.url = "https://www.google.com/log"
+        self.assertIsNone(browser._response_block(response))
+        page = Page()
+        page._radar_block = "http_429_xhr"
+        with patch.object(browser, "_PAGE", page), self.assertRaises(browser.BrowserBlockedError):
+            browser._load_cards(page, page.url)
+        self.assertEqual(page.visits, 0)
+
     def test_http_200_access_page_stops_without_a_retry_or_an_empty_result(self):
         page = Page()
         url = "https://www.google.com/travel/flights/unsupported?opaque=not-for-logs"
@@ -124,6 +153,11 @@ class PerformanceTests(unittest.TestCase):
         page.get_by_role = lambda *_a, **_kw: Locator()
         page.locator = lambda selector: NameLocator() if "aria-labelledby" in selector else Locator()
         self.assertEqual(browser._card_labels(page), [OUT])
+        class DirectLabel(Locator):
+            def evaluate_all(self, expression):
+                return [BACK]
+        page.locator = lambda selector: NameLocator() if "aria-labelledby" in selector else DirectLabel()
+        self.assertEqual(browser._card_labels(page), [BACK,OUT])
 
     def test_explicit_error_keeps_three_attempts_and_full_final_wait(self):
         with patch.object(browser, "_EARLY_ERRORS", 0):

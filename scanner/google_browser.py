@@ -163,21 +163,20 @@ def _card_labels(page):
             add(page.locator(selector))
         except Exception:
             continue
-    if not any("total duration" in label.lower() for label in labels):
-        # Some accessible cards expose their full name via aria-labelledby
-        # or on the row rather than in a single aria-label attribute.
-        try:
-            add_names = page.locator(
-                'a[aria-labelledby]:visible, button[aria-labelledby]:visible, '
-                '[role="link"][aria-labelledby]:visible, [role="button"][aria-labelledby]:visible'
-            ).evaluate_all("""nodes => nodes.slice(0,120).map(n =>
-                n.getAttribute('aria-labelledby').split(/\\s+/).map(
-                    id => (n.ownerDocument.getElementById(id)?.textContent || '').trim()
-                ).join(' ')
-            ).filter(name => /total duration/i.test(name))""")
-            labels.extend(name for name in dict.fromkeys(add_names) if name not in seen)
-        except Exception:
-            pass
+    # One page can mix both label formats. A readable top result must not
+    # suppress other itineraries whose accessible name uses aria-labelledby.
+    try:
+        add_names = page.locator(
+            'a[aria-labelledby]:visible, button[aria-labelledby]:visible, '
+            '[role="link"][aria-labelledby]:visible, [role="button"][aria-labelledby]:visible'
+        ).evaluate_all("""nodes => nodes.slice(0,120).map(n =>
+            n.getAttribute('aria-labelledby').split(/\\s+/).map(
+                id => (n.ownerDocument.getElementById(id)?.textContent || '').trim()
+            ).join(' ')
+        ).filter(name => /total duration/i.test(name))""")
+        labels.extend(name for name in dict.fromkeys(add_names) if name not in seen)
+    except Exception:
+        pass
     return labels
 
 
@@ -221,8 +220,26 @@ def page_block_reason(url):
     return None
 
 
+def _response_block(response):
+    """Only the main search and its flight-data requests count, not ads or images."""
+    location = urlsplit(response.url)
+    if location.hostname not in {"google.com", "www.google.com", "www.google.pl"}:
+        return None
+    kind = response.request.resource_type
+    if kind not in {"document", "xhr", "fetch"}:
+        return None
+    denied = page_block_reason(response.url)
+    if denied:
+        return denied
+    if ("flight" in location.path.lower() and response.status in {403, 409, 429, 503}):
+        return "http_%d_%s" % (response.status, kind)
+    return None
+
+
 def _check_block(page, body, stage):
     reason = page_block_reason(getattr(page, "url", "")) or block_reason(body)
+    if not reason and page is _PAGE:
+        reason = page._radar_block
     if not reason and hasattr(page, "main_frame"):
         # A visible challenge is sufficient even with no readable body text.
         challenge = page.locator(
@@ -436,19 +453,29 @@ def _page():
             viewport={"width": 1440, "height": 1100},
         )
         _PAGE = _CONTEXT.new_page()
+        # A shell can load with HTTP 200 while the actual results are refused.
+        # Retain only a fixed reason code and stop this browser on the first refusal.
+        page = _PAGE
+        page._radar_block = None
+        def observe(response):
+            if not page._radar_block:
+                page._radar_block = _response_block(response)
+        page.on("response", observe)
         return _PAGE
     except Exception as exc:
         _close()
         raise BrowserRuntimeError("Nie udało się uruchomić Chrome: %s" % type(exc).__name__) from exc
 
 
-def _load_cards(page, url, returning=False):
+def _load_cards(page, url, returning=False, *, probe=False):
     """Load cards with bounded retries for Google's slow/consent renders."""
     last_error = None
     blank_pages = 0
     for attempt in range(3):
         response = None
         try:
+            if page is _PAGE and page._radar_block:
+                raise BrowserBlockedError("Google: %s" % page._radar_block)
             _consume_query_slot()
             _pace_navigation()
             response = page.goto(url, wait_until="domcontentloaded", timeout=45000)
@@ -462,8 +489,9 @@ def _load_cards(page, url, returning=False):
             # incomplete/error shells and can otherwise waste another 25 s.
             cards = []
             seen = set()
-            labels = _wait_for_cards(page, retry_available=attempt < 2)
+            labels = _wait_for_cards(page, retry_available=not probe and attempt < 2)
             for label in labels:
+                label = " ".join((label or "").split())
                 if not label or label in seen:
                     continue
                 seen.add(label)
@@ -496,6 +524,13 @@ def _load_cards(page, url, returning=False):
             except Exception:
                 body = ""
             _check_block(page, body, "błąd odczytu")
+            if probe and isinstance(exc, (BrowserMissingCardsError, BrowserTransientEmptyError)):
+                kind = ("reload" if isinstance(exc, BrowserTransientEmptyError) else
+                        "empty" if not body else "loading" if "loading" in body else
+                        "results" if "search results" in body else "other")
+                raise BrowserMissingCardsError(
+                    "Próba wznowienia: brak kart (HTTP %s, ekran: %s)" %
+                    (getattr(response, "status", None) or "?", kind)) from exc
             if isinstance(exc, BrowserMissingCardsError):
                 blank_pages += 1
                 if blank_pages >= 2:
@@ -611,10 +646,10 @@ def _live_returns(page, outbound, original_url):
     return []
 
 
-def fetch_rendered(url, return_date=None):
+def fetch_rendered(url, return_date=None, *, probe=False):
     """Return normalized one-way or fully verified round-trip cards."""
     page = _page()
-    outbound_cards = _load_cards(page, url)
+    outbound_cards = _load_cards(page, url, probe=probe)
     if not return_date:
         verified = _one_way_cards(url, outbound_cards)
         if not verified:
@@ -642,6 +677,7 @@ def fetch_rendered(url, return_date=None):
                 page.get_by_role("heading", name="Returning flights", exact=True).wait_for(timeout=25000)
             except Exception:
                 heading_confirmed = False
+            _check_block(page, _visible_body_text(page), "wybór powrotu")
             inbound_cards = []
             if heading_confirmed:
                 try:

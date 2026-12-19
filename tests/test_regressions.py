@@ -1265,6 +1265,8 @@ class FlightRadarRegressionTests(unittest.TestCase):
                 return [{"id": "new-match", **body}]
             if method == "GET" and path == "telegram_connections":
                 return [{"chat_id": "123"}]
+            if method == "POST" and path == "telegram_outbox":
+                return [{"id": "queued"}]
             return []
 
         with patch.object(scanner, "api", side_effect=fake_api), patch.object(scanner, "telegram", return_value={"ok": True}):
@@ -1307,6 +1309,8 @@ class FlightRadarRegressionTests(unittest.TestCase):
                 return [{"id": "new-match", **body}]
             if method == "GET" and path == "telegram_connections":
                 return [{"chat_id": "123"}]
+            if method == "POST" and path == "telegram_outbox":
+                return [{"id": "queued"}]
             return []
 
         api_calls = []
@@ -1355,6 +1359,8 @@ class FlightRadarRegressionTests(unittest.TestCase):
                 return [state["match"].copy()]
             if method == "GET" and path == "telegram_connections":
                 return [{"chat_id": "1"}] if state["connected"] else []
+            if method == "POST" and path == "telegram_outbox":
+                return [{"id": "queued"}]
             return []
 
         with patch.object(scanner, "api", side_effect=fake_api), patch.object(scanner, "telegram", return_value={"ok": True}):
@@ -1631,7 +1637,7 @@ class FlightRadarRegressionTests(unittest.TestCase):
         self.assertIn("suggestions.onpointerdown = chooseSuggestion", app)
         self.assertIn("event.preventDefault();", app)
         self.assertIn("Zakres dat: maksymalnie 14 dni.", app)
-        self.assertIn('app.js?v=20261218-1', html)
+        self.assertIn('app.js?v=20261219-1', html)
 
     def test_personal_radar_queries_are_explicitly_scoped_to_current_user(self):
         app = (ROOT / "site" / "app.js").read_text()
@@ -2028,7 +2034,7 @@ class FlightRadarRegressionTests(unittest.TestCase):
 
     def test_frontend_bumps_script_cache_after_markup_change(self):
         html = (ROOT / "site" / "index.html").read_text()
-        self.assertIn('app.js?v=20261218-1', html)
+        self.assertIn('app.js?v=20261219-1', html)
         self.assertIn('styles.css?v=20261214-1', html)
 
     def test_frontend_uses_bounded_owner_scoped_history_rpc(self):
@@ -2109,6 +2115,8 @@ class FlightRadarRegressionTests(unittest.TestCase):
                 return [{"id": "match-verify", **body}]
             if method == "GET" and path == "telegram_connections":
                 return [{"chat_id": "123"}]
+            if method == "POST" and path == "telegram_outbox":
+                return [{"id": "queued"}]
             return []
 
         with patch.object(scanner, "api", side_effect=fake_api), \
@@ -2142,6 +2150,8 @@ class FlightRadarRegressionTests(unittest.TestCase):
                 return [{"id": "match-duration-recovery", **body}]
             if method == "GET" and path == "telegram_connections":
                 return [{"chat_id": "123"}]
+            if method == "POST" and path == "telegram_outbox":
+                return [{"id": "queued"}]
             return []
 
         with patch.object(scanner, "api", side_effect=fake_api), \

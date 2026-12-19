@@ -1,11 +1,14 @@
 """Exercise the actual dashboard on a narrow phone and desktop, offline."""
 from pathlib import Path
+import sys
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
 from playwright.sync_api import sync_playwright, expect
 
 SITE = Path(__file__).resolve().parents[1] / "site"
+sys.path.insert(0,str(SITE.parent / "scanner"))
+import gflights
 MOCK = """
 window.ASIA_RADAR_CONFIG={supabaseUrl:"https://test.supabase.co",supabaseAnonKey:"test",selectiveScans:window.testSelective};
 window.testQueries=[];
@@ -41,11 +44,13 @@ window.supabase={createClient(){return {
   },
   async rpc(name,p){
     if(name==="google_scan_pause_until") return {data:window.pauseUntil||null};
-    if(name==="radar_route") return {data:[{cabin:"economy",report:{matched:1,budget:4},priority:true}]};
+    if(name==="radar_route") return {data:p.p_monitor==="round"
+      ? [{cabin:"premium-economy",back:"2027-02-02",report:{failed:1}}]
+      : [{cabin:"economy",report:{matched:1,budget:4},priority:true}]};
     if(name==="radar_delivery") return {data:[{match_id:"match",state:"sent",price:1300,delivered:"2026-12-12T10:00:00Z"}]};
     if(name==="radar_recheck" && p.p_match==="match") return {data:"queued"};
     if(name==="radar_admin") return {data:{due_unique:30,completed_24h:48,rows:[{user_id:"owner",found:1,total:8,recent:5,due:3,unchecked:2,failed:1,sent:2}],
-        sources:{first_checks:3,refreshes:2,shared_savings:1},
+        sources:{first_checks:3,refreshes:2,shared_savings:1,...window.sourceState},
         timer:{tick:"2026-12-12T12:00:00Z",last_scan_request:"2026-12-12T11:50:00Z",scan_start:"2026-12-12T11:51:00Z"}}};
     if(name==="radar_overview")return {data:[{monitor_id:"m",offers:1,cheapest:1300,calendar:[{day:"2027-01-30",best:1300}]}]};
     if(name==="radar_bookmark"){ window.saved=p.p_saved; return {data:true}; }
@@ -56,7 +61,7 @@ window.supabase={createClient(){return {
       total_count:1,other_min:1590,stars:5,price_pln:1300,airline_name:"Test",cabin:"ECONOMY",source:"Google Flights",
       travel_date:"2027-01-30",verification_status:"verified",last_seen_at:"2026-12-12T10:00:00Z"}]};
     if(p.p_query==="Bangkok") await new Promise(resolve=>window.releaseFirst=resolve);
-  } return {data:name==="get_monitor_scan_progress"?{total_count:9,recent_count:4,scanned_count:5,
+  } return {data:name==="get_monitor_scan_progress"?{total_count:9,recent_count:p.p_monitor_id==="round"?0:4,scanned_count:5,
     failed:1,due_count:3,budget:7}:[],error:null};}
 }}};
 """
@@ -107,6 +112,15 @@ def run():
             diagnostic.locator("[data-diagnose]").click()
             expect(diagnostic).to_contain_text("Dopasowania: 1")
             expect(diagnostic).to_contain_text("cena: 4")
+            expect(diagnostic.locator("a")).to_have_attribute("href",gflights.build_url(
+                "WAW","HKT","2027-01-30","economy").replace("hl=en","hl=pl"))
+            second = page.locator("#monitorList .route-check").nth(1)
+            second.locator("summary").click()
+            second.locator("[data-diagnose]").click()
+            expect(second).to_contain_text("Błąd odczytu")
+            expect(second.locator("a")).to_have_attribute("href",gflights.build_url(
+                "WAW","AGA","2027-01-30","premium-economy","2027-02-02").replace("hl=en","hl=pl"))
+            expect(page.locator("#monitorList")).to_contain_text("To nie oznacza braku lotów")
             report = page.locator("#monitorList details.scan-error-details").first
             report.locator("summary").click()
             expect(report).to_contain_text("Sprawdzone w 24 h: 4 z 9")
@@ -188,9 +202,12 @@ def run():
                     control.click()
                 assert requests.pop() == {"full_queue_scan":full,"failed_only":failed}
             page.add_init_script("window.pauseUntil=new Date(Date.now()+3600000).toISOString()")
+            page.add_init_script("window.sourceState={google:'unavailable',google_incident_at:'2026-12-12T11:00:00Z',google_clean_scans:0}")
             page.reload()
             page.locator("#adminTab").click()
             expect(page.locator("#scanPause")).to_contain_text("czas w Polsce")
+            expect(page.locator("#adminHealth")).to_contain_text("pełne skany po awarii: 0/2")
+            expect(page.locator("#adminHealth")).to_contain_text("brak prognozy")
             for button in ("scanDueButton","scanErrorsButton","scanFullButton"):
                 expect(page.locator("#"+button)).to_be_disabled()
             assert not requests

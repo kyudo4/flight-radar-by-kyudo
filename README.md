@@ -279,13 +279,21 @@ Zapisana blokada Google oznacza ostrzeżenie w Actions i przerwę 6 h.
 Chrome korzysta ze zwykłego ekranu zgody, wybiera „Odrzuć wszystko” i czeka na
 przekierowanie. Strony /sorry i /travel/flights/unsupported są traktowane
 jak ograniczenie dostępu nawet wtedy, gdy serwer zwraca HTTP 200.
-Po serii błędów odczytu na trzech różnych trasach skaner zachowuje
-pozostałą kolejkę na następny przebieg. Gdy żaden odczyt się nie powiedzie,
-panel pokazuje niedostępność źródła, a administrator otrzymuje jedno ostrzeżenie
-na incydent. Incydent zamykają dopiero dwa kolejne niepuste skany, które poprawnie
+Po serii błędów odczytu na trzech różnych trasach lub po sześciu kolejnych
+błędach nawet na jednej trasie skaner zachowuje pozostałą kolejkę na następny
+przebieg. Rozpoznaje także odmowę pobrania danych lotu po załadowaniu strony HTTP 200.
+Po awarii zaczyna od jednej pozycji z kolejki: brak kart po pełnym czasie oczekiwania
+kończy próbę bez przeładowania. Czytelny wynik pozwala kontynuować tę samą partię.
+Blokada i niedostępność wyników Google są jednym incydentem, z jednym ostrzeżeniem
+na Telegramie. Incydent zamykają dopiero dwa kolejne niepuste skany, które poprawnie
 ukończyły wszystkie zaplanowane zapytania Google. Skan pusty lub pominięty nie
 potwierdza powrotu źródła, a nieudana partia zeruje serię. Błąd bazy lub uruchomienia Chrome
 nadal oznacza awarię skanu.
+Pod „Sprawdź wyniki konkretnej trasy” można ręcznie otworzyć wyszukiwanie dla
+konkretnej daty, kierunku, klasy i powrotu. Link nie potwierdza ceny, nie uruchamia
+skanera i nie zmienia kolejki. Przy uzgadnianiu ofert po zmianie filtrów skaner
+odzyskuje także pierwsze, niewysłane jeszcze powiadomienia z bieżących dopasowań
+bez powtórnego dodawania wiadomości już obecnych w kolejce Telegrama.
 Jeżeli część tras przejdzie, przebieg kończy się
 statusem `partial`, zapisuje pokrycie kolejki, liczbę błędów i liczbę odłożonych pozycji
 oraz kończy workflow poprawnie, ponieważ pozostałe pozycje są bezpiecznie zachowane

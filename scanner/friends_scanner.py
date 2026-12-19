@@ -15,6 +15,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import gflights
+import google_incidents
 import rss
 import telegram_io
 import telegram_delivery
@@ -430,24 +431,7 @@ def fetch_scan_queue_summary():
 
 
 def previous_scan_state():
-    rows = api("GET", "scan_runs", params={
-        "select":"sources,finished_at,status", "sources->rss_retry":"not.is.null",
-        "finished_at":"not.is.null", "order":"finished_at.desc", "limit":"1",
-    })
-    if not rows:
-        return {}
-    row = rows[0]
-    state = row["sources"] or {}
-    # Startup failures and a block detected by the separate charter scanner
-    # can have no saved source snapshot. They break recovery, not the incident.
-    if state.get("google_clean_scans") and (
-        row["status"] in {"error","blocked"} or api("GET", "scan_runs", params={
-            "select":"id", "status":"in.(error,blocked)",
-            "finished_at":"gt."+row["finished_at"], "limit":"1",
-        })
-    ):
-        state = {**state, "google_clean_scans":0}
-    return state
+    return google_incidents.previous_state(api)
 
 
 def google_incident_state(previous, *, unavailable, clean_batch, idle, at):
@@ -607,7 +591,8 @@ def fetch_task(task):
     last_error = None
     for attempt in range(FETCH_RETRIES):
         try:
-            return gflights.fetch_gf(task["origin"], task["dest"], task["date"], seat=task["cabin"], return_date=task.get("return_date"))
+            return gflights.fetch_gf(task["origin"], task["dest"], task["date"], seat=task["cabin"],
+                                     return_date=task.get("return_date"), probe=task.get("probe", False))
         except (gflights.BlockedError, gflights.RenderedReadExhausted):
             raise
         except (gflights.SourceParseError, urllib.error.URLError, TimeoutError, OSError) as exc:
@@ -945,8 +930,10 @@ def quality(flight, filters, allow_unverified=False):
         return False
     if filters.get("direct_only") and any(value != 0 for value in stops_values):
         return False
-    excluded = [str(x).lower() for x in filters.get("excluded_airlines", [])]
-    return not any(x in (flight.get("airline_name") or "").lower() for x in excluded)
+    excluded = [str(x).strip().casefold() for x in filters.get("excluded_airlines") or []]
+    name = (flight.get("airline_name") or "").casefold()
+    code = (flight.get("airline") or "").casefold()
+    return not any(x and (x in name or x == code) for x in excluded)
 
 
 def budget_ok(flight, filters):
@@ -1160,7 +1147,8 @@ def record_source_error(count, routes, route):
 
 
 def source_circuit_open(count, routes):
-    return count >= 3 and len(routes) >= 3
+    # A queue consisting of only one or two routes must have a bound too.
+    return count >= 6 or (count >= 3 and len(routes) >= 3)
 
 
 def market_price_stars(price, market_prices):
@@ -1285,7 +1273,7 @@ def reconcile_existing_monitor_matches(monitor):
     if not isinstance(result, dict):
         return set()
     ids = set()
-    for key in ("new_offer_ids", "reactivated_offer_ids"):
+    for key in ("new_offer_ids", "reactivated_offer_ids", "pending_offer_ids"):
         values = result.get(key) or []
         ids.update(str(value) for value in values if value)
     return ids
@@ -1621,7 +1609,7 @@ def send_due_alert(match, offer, monitor, connection):
     ]]}
     generation = int(match.get("_monitor_generation") or 0)
     dedupe_key = "%s:%s:%s" % (match["id"], price, generation)
-    api("POST", "telegram_outbox", body={
+    inserted = api("POST", "telegram_outbox", body={
         "user_id": monitor["user_id"],
         "monitor_id": monitor["id"],
         "match_id": match["id"],
@@ -1634,10 +1622,9 @@ def send_due_alert(match, offer, monitor, connection):
         "status": "pending",
         "available_at": datetime.utcnow().isoformat() + "Z",
     }, params={"on_conflict": "dedupe_key", "_resolution": "ignore-duplicates"})
-    # Delivery is acknowledged by telegram_delivery.py, not by queue creation.
-    # Keeping notified_at null makes the outbox and panel truthful if the bot
-    # is temporarily unavailable.
-    return True
+    # PostgREST returns no rows on an ignored duplicate. Do not count
+    # it as another new notification in the scanner's totals.
+    return bool(inserted)
 
 
 def process_candidate(monitor, task, flight, previous=None, preferences=None, market_prices=None, verification_cache=None, saved_offer=None):
@@ -1766,6 +1753,16 @@ def process_candidate(monitor, task, flight, previous=None, preferences=None, ma
 
 def run_reserved_scan(remaining=None):
     now = datetime.utcnow()
+    if RESERVED_RUN_ID:
+        # A GitHub rerun reuses its inputs. Only the original queued job may
+        # start: do not reopen a blocked/completed run or create a second one.
+        claimed = api("PATCH", "scan_runs", body={"status":"running"}, params={
+            "id": "eq." + RESERVED_RUN_ID, "status": "eq.queued", "finished_at": "is.null",
+            "started_at": "gte." + (now - timedelta(minutes=30)).isoformat() + "Z",
+        })
+        if not claimed:
+            log("Pominięto przebieg: rezerwacja została już wykorzystana lub wygasła")
+            return None
     active_profiles = api("GET", "profiles", params={"status": "eq.active", "select": "id", "limit": "20"})
     active_ids = [row["id"] for row in active_profiles]
     monitors = api("GET", "monitors", params={"status": "eq.active", "user_id": "in.(%s)" % ",".join(active_ids) if active_ids else "in.(00000000-0000-0000-0000-000000000000)", "select": "*", "limit": "100"})
@@ -1843,6 +1840,18 @@ def run_reserved_scan(remaining=None):
     first_tasks = [task for task in selected_tasks if task["cabin"] == "first"][:limits["first"]]
     standard_tasks = [task for task in selected_tasks if task["cabin"] != "first"][:limits["standard"]]
     tasks = interleave_scan_tasks(standard_tasks, first_tasks)
+    # Test recovery on actual due work, not an extra synthetic request. A
+    # readable page continues the entire planned batch in the same run.
+    probing = bool(previous_state.get("google_incident_at") and not previous_state.get("google_clean_scans"))
+    probe_turn = previous_state.get("probe_turn", 0)
+    if probing and tasks:
+        priority_ids = {row["id"] for row in due_items if row.get("recheck_at")}
+        first = next((i for i,t in enumerate(tasks) if priority_ids.intersection(t["item_ids"])),
+                     probe_turn % len(tasks))
+        tasks.insert(0, tasks.pop(first))
+        tasks[0]["probe"] = True
+        probe_turn += 1
+        log("Wznowienie po awarii: sprawdzam dostępność na pierwszej trasie z kolejki.")
     log("Aktywne monitory: %d, zaległe kombinacje: %d, wybrane elementy: %d, zaplanowane zapytania: %d, limity: %d + %d First" % (len(active), len(all_due_items), len(due_items), len(tasks), limits["standard"], limits["first"]))
     initial = {"status": "running", "query_count": 0, "due_item_count": due_item_count,
                "total_queue_count": total_queue_count, "failed_count": 0,
@@ -1851,13 +1860,16 @@ def run_reserved_scan(remaining=None):
                "blocked": False, "error": None}
     if os.getenv("WATCHDOG") == "true":
         initial["sources"] = {"watchdog": True, "google": "running", "at": datetime.now(timezone.utc).isoformat()}
-    run = None
     if RESERVED_RUN_ID:
-        reserved = api("GET", "scan_runs", params={"id": "eq." + RESERVED_RUN_ID, "select": "*"})
-        run = reserved[0] if reserved else None
-        if run:
-            api("PATCH", "scan_runs", body=initial, params={"id": "eq." + RESERVED_RUN_ID})
-    if not run:
+        updated = api("PATCH", "scan_runs", body=initial, params={
+            "id": "eq." + RESERVED_RUN_ID, "status":"eq.running", "finished_at":"is.null"})
+        if not updated or google_scan_paused():
+            if updated:
+                api("PATCH", "scan_runs", body={"status":"paused", "finished_at":datetime.now(timezone.utc).isoformat()},
+                    params={"id":"eq."+RESERVED_RUN_ID,"status":"eq.running"})
+            return None
+        run = updated[0]
+    else:
         run = api("POST", "scan_runs", body=initial)[0]
     offers_count = 0
     sent_count = 0
@@ -1914,6 +1926,7 @@ def run_reserved_scan(remaining=None):
             task["generations"] = {mid:active_by_id[mid].get("queue_generation",0) for mid in task["monitor_ids"]}
             reports = defaultdict(lambda: defaultdict(int))
             task_failed = False
+            probe_failed = False
             try:
                 started = time.perf_counter()
                 try:
@@ -1936,6 +1949,7 @@ def run_reserved_scan(remaining=None):
                 source_capacity_reached = True
                 break
             except (gflights.SourceParseError, OSError) as exc:
+                probe_failed = bool(task.get("probe") and isinstance(exc, gflights.EmptyResultsPage))
                 task_errors.append(task_error(task, exc))
                 log("Pominięto zapytanie po błędzie źródła: %s" % task_errors[-1])
                 source_errors_in_row, source_error_routes = record_source_error(
@@ -2024,9 +2038,11 @@ def run_reserved_scan(remaining=None):
                 if not blocked:
                     time.sleep(REQUEST_DELAY_SECONDS)
             pause_until = record_task(task, reports, task_failed, datetime.utcnow())
-            stop_source = task_failed and source_circuit_open(source_errors_in_row, source_error_routes)
+            stop_source = probe_failed or (task_failed and source_circuit_open(source_errors_in_row, source_error_routes))
             if stop_source:
-                task_errors.insert(0, "Google: seria błędów odczytu na trzech różnych trasach; reszta kolejki zachowana.")
+                task_errors.insert(0, "Google: próba wznowienia bez wyników; kolejka zachowana." if probe_failed
+                                   else "Google: seria błędów odczytu (%d zapytań, trasy: %d); reszta kolejki zachowana."
+                                   % (source_errors_in_row, len(source_error_routes)))
                 log(task_errors[0])
                 source_degraded = True
             if not task_failed:
@@ -2104,8 +2120,8 @@ def run_reserved_scan(remaining=None):
                             or runtime_limit_reached or TARGET_MONITOR_NAME or os.getenv("FAILED_ONLY") == "true")
                        and 0 < len(tasks) == executed_count == successful_google_tasks == completed_tasks)
         incident_at, clean_scans = google_incident_state(
-            previous_state, unavailable=source_unavailable, clean_batch=clean_batch,
-            idle=not (tasks or blocked or sync_errors), at=datetime.now(timezone.utc).isoformat(),
+            previous_state, unavailable=source_unavailable or blocked, clean_batch=clean_batch,
+            idle=not (tasks or blocked or sync_errors), at=blocked_at or datetime.now(timezone.utc).isoformat(),
         )
         # Do this only after every queued Google task in this run succeeded.
         # A failed/partial source response must preserve the previous offer
@@ -2151,6 +2167,7 @@ def run_reserved_scan(remaining=None):
                         "degraded": source_degraded or source_capacity_reached or runtime_limit_reached,
                         "google_incident_at": incident_at,
                         "google_clean_scans": clean_scans,
+                        "probe_turn": probe_turn if incident_at else 0,
                         "google": "blocked" if blocked else "unavailable" if source_unavailable else
                         "partial" if failed_google_tasks or source_capacity_reached else "ok" if successful_google_tasks else "idle",
                         "rss": {name:bool(value.get("ok")) for name,value in rss.FEED_STATUS.items()

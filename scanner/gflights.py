@@ -49,6 +49,10 @@ class RenderedReadExhausted(SourceParseError):
     """The browser has already spent its own retry budget on this query."""
 
 
+class EmptyResultsPage(RenderedReadExhausted):
+    """No cards and no explicit confirmation of a valid empty search."""
+
+
 class SourceCapacityError(RuntimeError):
     """Bezpieczny limit cięższego, renderowanego odczytu został wykorzystany."""
 
@@ -169,29 +173,31 @@ def _fetch_server(origin, dest, date, seat="business", return_date=None, timeout
     return parsed[0].get("price_pln") if parsed else None, flights
 
 
-def fetch_gf(origin, dest, date, seat="business", return_date=None, timeout=35):
+def fetch_gf(origin, dest, date, seat="business", return_date=None, timeout=35, *, probe=False):
     """Return live offers, falling back to one reusable rendered Chrome page."""
     url = build_url(origin, dest, date, seat, return_date=return_date)
     if os.environ.get("GOOGLE_RENDERED_FIRST", "false").lower() == "true":
-        return _fetch_rendered(url, return_date)
+        return _fetch_rendered(url, return_date, probe=probe)
     try:
         return _fetch_server(origin, dest, date, seat, return_date, timeout)
     except SourceParseError as lightweight_error:
         if os.environ.get("GOOGLE_BROWSER_FALLBACK", "true").lower() == "false":
             raise
-        return _fetch_rendered(url, return_date, lightweight_error)
+        return _fetch_rendered(url, return_date, lightweight_error, probe=probe)
 
 
-def _fetch_rendered(url, return_date, lightweight_error="Odczyt renderowany Google"):
+def _fetch_rendered(url, return_date, lightweight_error="Odczyt renderowany Google", *, probe=False):
     """Read one rendered search without a preceding server request."""
     try:
-        rendered = google_browser.fetch_rendered(url, return_date=return_date)
+        rendered = google_browser.fetch_rendered(url, return_date=return_date, probe=probe)
     except google_browser.BrowserCapacityError as exc:
         raise SourceCapacityError(str(exc)) from exc
     except google_browser.BrowserBlockedError as exc:
         raise BlockedError(str(exc)) from exc
     except google_browser.BrowserNoFlightsError:
         return None, []
+    except google_browser.BrowserMissingCardsError as exc:
+        raise EmptyResultsPage(str(exc)) from exc
     except google_browser.BrowserParseError as exc:
         raise RenderedReadExhausted("%s: %s" % (lightweight_error, exc)) from exc
     flights = []

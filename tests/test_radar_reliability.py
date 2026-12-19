@@ -21,6 +21,8 @@ class RadarTests(unittest.TestCase):
         due = [dict(id=str(i),monitor_id="m",origin="WAW",destination=d,
                     travel_date="2027-03-01",cabin="economy") for i,d in enumerate(["BKK","FDF","CMB","NRT"])]
         for error, expected, reads in [
+                ([(None, [])] * 4, "ok", 4),
+                (scanner.gflights.EmptyResultsPage("blank during recovery"), "partial", 1),
                 (scanner.gflights.RenderedReadExhausted("missing cards"), "partial", 3),
                 (google_browser.BrowserRuntimeError("broken browser install"), "error", 1)]:
             with self.subTest(error=error):
@@ -44,12 +46,19 @@ class RadarTests(unittest.TestCase):
                             scanner.run_reserved_scan()
                     else:
                         self.assertIsNone(scanner.run_reserved_scan())
-                        scanner.scanner_warning.assert_called_once()
-                        self.assertEqual(scanner.record_task.call_count,3)
+                        if expected == "ok":
+                            scanner.scanner_warning.assert_not_called()
+                        else:
+                            scanner.scanner_warning.assert_called_once()
+                        self.assertEqual(scanner.record_task.call_count,reads)
+                        self.assertTrue(scanner.fetch_task.call_args_list[0].args[0]["probe"])
                     self.assertEqual(scanner.fetch_task.call_count,reads)
                 result=db.call_args.kwargs["body"]
                 self.assertEqual(result["status"],expected)
-                self.assertEqual(result["deferred_count"],4)
+                self.assertEqual(result["deferred_count"],0 if expected=="ok" else 4)
+                if expected=="ok":
+                    self.assertEqual(result["sources"]["google_clean_scans"],1)
+                    self.assertEqual(result["sources"]["google_incident_at"],"first-error")
                 self.assertFalse(result["blocked"])
                 if expected=="partial":
                     self.assertEqual(result["sources"]["google"],"unavailable")
@@ -115,6 +124,43 @@ class RadarTests(unittest.TestCase):
             self.assertEqual(api.call_args.kwargs["params"]["status"],"in.(error,blocked)")
             self.assertEqual(api.call_args.kwargs["params"]["finished_at"],"gt."+row["finished_at"])
 
+    def test_explicit_block_and_unreadable_pages_share_one_incident(self):
+        start = self.now.isoformat()
+        later = (self.now + timedelta(hours=8)).isoformat()
+        state = {"google_incident_at":start, "google_clean_scans":0, "google":"blocked"}
+        last = {"status":"blocked","started_at":later,"finished_at":later,"sources":state}
+        with patch.object(notices,"api",side_effect=[[last],[{"id":"admin"}],[]]), \
+                patch.object(notices,"send") as send:
+            notices.health(self.now + timedelta(hours=9))
+            self.assertEqual(send.call_args.args[1],"health:source:"+start)
+            self.assertIn("Przerwa do",send.call_args.args[2])
+        # A separate check has no snapshot, but should also open an incident.
+        prior = {"status":"ok","finished_at":start,"sources":{"rss_retry":{}}}
+        with patch.object(scanner,"api",side_effect=[[prior],[{"finished_at":later}]]):
+            recovered = scanner.previous_scan_state()
+            self.assertEqual(recovered["google_incident_at"],later)
+            self.assertEqual(recovered["google_clean_scans"],0)
+
+    def test_delivery_receipt_retry_does_not_repeat_notification(self):
+        claim={"token":"receipt","chat_id":"test"}
+        with patch.object(notices,"api",side_effect=[claim,TimeoutError(),[claim]]) as api, \
+                patch.object(notices,"telegram",return_value={"ok":True}) as send, \
+                patch.object(notices.time,"sleep"):
+            self.assertTrue(notices.send("admin","incident","test"))
+            send.assert_called_once()
+            self.assertEqual(api.call_args_list[1],api.call_args_list[2])
+
+    def test_rerun_cannot_replace_the_completed_or_running_reservation(self):
+        with patch.multiple(scanner, RESERVED_RUN_ID="used", api=Mock(return_value=[]),
+                            fetch_task=Mock(), log=Mock()):
+            self.assertIsNone(scanner.run_reserved_scan())
+            scanner.fetch_task.assert_not_called()
+            scanner.api.assert_called_once()
+            claim = scanner.api.call_args.kwargs["params"]
+            self.assertEqual(claim["status"],"eq.queued")
+            self.assertEqual(claim["finished_at"],"is.null")
+            self.assertIn("started_at",claim)
+
     def test_single_slot_batches_resume_rotation_across_runs(self):
         base = dict(origin="WAW", destination="BKK", cabin="first", monitor_id="m")
         rows = [dict(base, id="new", travel_date="2027-01-01"),
@@ -137,6 +183,20 @@ class RadarTests(unittest.TestCase):
                 scanner,"api",side_effect=[[good,good],[{"id":"block"}],[good,good],[]]):
             self.assertEqual(scanner.adaptive_query_limits(), {"stage":1,"standard":8,"first":2})
             self.assertEqual(scanner.adaptive_query_limits(), {"stage":2,"standard":16,"first":3})
+
+    def test_pending_alert_id_is_recovered_but_duplicate_outbox_is_not_a_new_send(self):
+        monitor = {"user_id":"u","id":"m","filters":{"budget_pln":1400}}
+        with patch.object(scanner,"api",side_effect=[{"pending_offer_ids":["o"]},[]]):
+            self.assertEqual(scanner.reconcile_existing_monitor_matches(monitor), {"o"})
+            self.assertFalse(scanner.send_due_alert(
+                {"id":"match","stars":3,"telegram_eligible":True},
+                {"price_pln":1300,"tags":[]}, monitor, {"chat_id":"test"}))
+
+    def test_single_route_error_streak_is_bounded_and_exclusions_match_airline_code(self):
+        self.assertTrue(scanner.source_circuit_open(6,{("WAW","BKK")}))
+        flight = {"airline":"LO","airline_name":"Polish Airlines","duration_h":3,"stops":0}
+        self.assertFalse(scanner.quality(flight,{"excluded_airlines":[" lo "]}))
+        self.assertTrue(scanner.quality(flight,{"excluded_airlines":["  "]}))
 
     def test_browser_pacing_waits_only_for_remaining_time(self):
         with patch.dict(scanner.os.environ, {"GOOGLE_NAVIGATION_INTERVAL_SECONDS":"5"}), \

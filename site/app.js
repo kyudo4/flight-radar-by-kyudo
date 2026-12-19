@@ -37,21 +37,20 @@
   const csv = value => value.split(",").map(x => x.trim().toUpperCase()).filter(Boolean);
   const dateFmt = value => value ? new Date(value + "T12:00:00").toLocaleDateString("pl-PL") : "—";
   const dateTimeFmt = value => value ? new Date(value).toLocaleString("pl-PL", { dateStyle: "short", timeStyle: "short" }) : "jeszcze nie sprawdzono";
-  const isoDate = value => {
-    const date = value ? new Date(`${value}T12:00:00`) : new Date();
+  const isoDate = (date = new Date()) => {
     return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
   };
   const addDays = (value, days) => {
     const date = new Date(`${value}T12:00:00`);
     date.setDate(date.getDate() + days);
-    return isoDate(date.toISOString().slice(0, 10));
+    return isoDate(date);
   };
   const todayIso = () => isoDate();
   function validRoundTripPairCount(from, to, returnFrom, returnTo) {
     if (!from || !to || !returnFrom || !returnTo || from > to || returnFrom > returnTo) return 0;
     let total = 0;
     for (let departure = new Date(`${from}T12:00:00`); departure <= new Date(`${to}T12:00:00`); departure.setDate(departure.getDate() + 1)) {
-      const departureIso = isoDate(departure.toISOString().slice(0, 10));
+      const departureIso = isoDate(departure);
       const firstValidReturn = returnFrom > departureIso ? returnFrom : addDays(departureIso, 1);
       if (firstValidReturn <= returnTo) {
         total += Math.round((new Date(`${returnTo}T12:00:00`) - new Date(`${firstValidReturn}T12:00:00`)) / 86400000) + 1;
@@ -356,11 +355,39 @@
     const dates=[];
     for (let d=f.from; d && d<=f.to && dates.length<14; d=addDays(d,1)) dates.push(d);
     return `<details class="route-check"><summary>Sprawdź wyniki konkretnej trasy</summary>
+      <p class="field-help">Wybierz trasę i datę. Przy każdym wyniku możesz otworzyć wyszukiwanie w Google Flights. Sprawdź tam cenę, czas i przesiadki.</p>
       <div class="route-fields"><label>Wylot<select>${options(f.origins)}</select></label>
       <label>Cel<select>${options(f.destinations)}</select></label>
       <label>Data wylotu<select>${dates.map(d=>`<option value="${esc(d)}">${dateFmt(d)}</option>`).join("")}</select></label>
       <button type="button" class="secondary" data-diagnose="${esc(m.id)}">Pokaż wyniki</button></div>
       <div role="status"></div></details>`;
+  }
+
+  // The same single-adult flight filter as gflights.build_url. No background
+  // requests, monitor IDs or user settings are sent when rendering a link.
+  function flightSearchUrl(origin, destination, day, cabin, back) {
+    const seat = {economy:1,"premium-economy":2,business:3,first:4}[String(cabin).toLowerCase().replace("_","-")];
+    if (!Number.isInteger(seat) || ![origin,destination].every(x=>/^[A-Z]{3}$/.test(x)) ||
+        ![day,...(back?[back]:[])].every(x=>/^\d{4}-\d{2}-\d{2}$/.test(x)) || (back && back<=day)) return "";
+    // Length-prefixed fields are fixed ASCII dates and three-letter codes.
+    const bytes = String.fromCharCode;
+    const field = (tag, value) => bytes(tag,value.length)+value;
+    const leg = (a,b,date) => field(26,field(18,date)+field(106,field(18,a))+field(114,field(18,b)));
+    const legs = leg(origin,destination,day)+(back ? leg(destination,origin,back) : "");
+    const tfs = btoa(legs + bytes(66,1,1,72,seat,152,1,back?1:2));
+    return "https://www.google.com/travel/flights?"+new URLSearchParams({tfs,hl:"pl",gl:"PL",curr:"PLN"});
+  }
+
+  function coverageNote(progress) {
+    if (!progress?.total_count || progress.recent_count == null) return "";
+    const total = Number(progress.total_count), recent = Number(progress.recent_count);
+    if (recent >= total && !progress.failed) return "";
+    const text = recent === 0 && progress.failed
+      ? "W ostatnich 24 h nie udało się potwierdzić żadnego wyniku. To nie oznacza braku lotów."
+      : recent === 0 ? "Nie ma jeszcze wyników z ostatnich 24 h. Trasy czekają na sprawdzenie."
+      : recent < total ? `W ostatnich 24 h sprawdzono ${recent} z ${total} kombinacji. Wyniki są niepełne.`
+      : "Część cen nie została odświeżona. Sprawdź szczegóły trasy.";
+    return `<p class="field-help${progress.failed?" scan-health-warning":""}">${text}</p>`;
   }
 
   async function inspectRoute(button) {
@@ -377,12 +404,14 @@
       const reasons={budget:"cena",duration:"czas",stops:"przesiadki",airline:"linia",unconfirmed:"brak potwierdzenia"};
       out.innerHTML=data.map(row=>{
         const r=row.report;
+        const search=flightSearchUrl(p_origin,p_destination,p_day,row.cabin,row.back);
         const declined=Object.entries(reasons).filter(([k])=>r?.[k]>0).map(([k,v])=>v+": "+Number(r[k])).join(" · ");
         const result=r?.failed?"Błąd odczytu lub zapisu":!r?"Brak raportu":!Object.keys(r).length?"Brak lotów":
           "Dopasowania: "+Number(r.matched||0)+(declined?" · Odrzucone: "+declined:"");
         return `<div class="health-row"><strong>${esc(CABINS[String(row.cabin).toUpperCase()]||row.cabin)}${row.back?" · powrót "+dateFmt(row.back):""}</strong>
           <span>${esc(result)}${r?.near?" · poza filtrem od "+money(r.near):""}</span>
-          <small>Ostatni udany odczyt: ${dateTimeFmt(row.checked)} · ${row.priority?"priorytet":Date.parse(row.due)<=Date.now()?"czeka w kolejce":"kolejne sprawdzenie od "+dateTimeFmt(row.due)}</small></div>`;
+          <small>Ostatni udany odczyt: ${dateTimeFmt(row.checked)} · ${row.priority?"priorytet":Date.parse(row.due)<=Date.now()?"czeka w kolejce":"kolejne sprawdzenie od "+dateTimeFmt(row.due)}</small>
+          ${search?`<a href="${esc(search)}" target="_blank" rel="noopener noreferrer">Sprawdź w Google Flights ↗</a>`:""}</div>`;
       }).join("");
     } catch { out.textContent="Nie udało się odczytać diagnostyki. Spróbuj ponownie."; }
     finally {button.disabled=false;fields.forEach(x=>x.disabled=false);}
@@ -408,7 +437,7 @@
       <div><strong>${info ? "Aktualne oferty: "+Number(info.offers) : "Pobieranie statystyk niedostępne"}</strong>
       ${info?.cheapest ? "<strong>od "+money(info.cheapest)+"</strong>" : ""}</div>
       ${percent!=null ? `<div><span>Pokrycie w 24 h</span><b>${percent}%</b></div><progress aria-label="Pokrycie w 24 godziny" max="100" value="${percent}"></progress>`:""}
-      ${nearMiss(info)}</div>` : "";
+      ${coverageNote(progress)}${nearMiss(info)}</div>` : "";
     return `<article class="monitor-card"><div class="monitor-card-head"><div><h3>${esc(m.name)}</h3><div class="monitor-route">${esc(route)}</div></div><span class="monitor-status ${m.status === "active" ? "status-active" : "status-suspended"}">${m.status === "active" ? "Aktywny" : "Wstrzymany"}</span></div><div class="monitor-info"><div class="monitor-info-row"><span>Klasa</span><strong>${esc(cabinLabel || "—")}</strong></div><div class="monitor-info-row"><span>Daty</span><strong>${esc(dateLabel)}</strong></div><div class="monitor-info-row"><span>Budżet</span><strong>Do ${esc(f.budget_pln ?? "—")} PLN</strong></div><div class="monitor-info-row"><span>Lot</span><strong>${durationLabel} · maks. ${esc(f.max_stops ?? "—")} przesiad.</strong></div><div class="monitor-info-row"><span>Telegram</span><strong>Wszystkie oferty spełniające filtry</strong></div>${airlineRules ? `<div class="monitor-info-row monitor-info-wide"><span>Linie</span><strong>${esc(airlineRules)}</strong></div>` : ""}<div class="monitor-info-row monitor-info-wide"><span>Status skanu</span><strong>${esc(nextScan)}${m.last_scanned_at?" · Ostatnio: "+esc(dateTimeFmt(m.last_scanned_at)):""}</strong></div></div>${meter}${m.status==="active"?routePanel(m):""}${scanBreakdown(progress).replace("<p>", "<p>"+esc(queueLabel)+" · ")}<div class="card-actions">${m.status==="active"?`<button class="open-results" data-open-monitor="${m.id}">Zobacz oferty</button>`:""}${clone}<button data-action="edit" data-id="${m.id}">Edytuj</button><button data-action="pause" data-id="${m.id}" data-status="${m.status}">${m.status === "active" ? "Wstrzymaj" : "Wznów"}</button><button data-action="delete" data-id="${m.id}">Usuń</button></div></article>`;
   }
 
@@ -755,7 +784,7 @@
       for (const m of monitors.filter(m=>m.status==="active" && (!$("offerMonitor").value || m.id===$("offerMonitor").value))) {
         const info=overview[m.id], report=scanBreakdown(monitorProgress[m.id]);
         if (info && !info.offers && report) $("offerList").insertAdjacentHTML("beforeend",
-          `<article class="monitor-card"><strong>${esc(m.name)}</strong>${nearMiss(info)}${report.replace("<details ","<details open ")}</article>`);
+          `<article class="monitor-card"><strong>${esc(m.name)}</strong>${coverageNote(monitorProgress[m.id])}${nearMiss(info)}${report.replace("<details ","<details open ")}</article>`);
       }
     }
     $("offerList").querySelectorAll("[data-recheck]").forEach(b=>b.onclick=async()=>{
@@ -916,9 +945,10 @@
     const pending = Number(stats.due_unique);
     const rate = completed / 24;
     const hours = Math.ceil(pending / rate);
-    const eta = pending === 0 ? "brak zaległości" : !scanAllowed || !Number.isFinite(hours) || hours <= 0 ||
-      scans[0]?.status==="error" ? "brak prognozy" : hours < 48 ? "ok. "+hours+" godz." : "ok. "+Math.ceil(hours/24)+" dni";
     const src = stats.sources || {}, timer=stats.timer || {};
+    const unavailable = ["unavailable","blocked"].includes(src.google) || ["error","blocked"].includes(scans[0]?.status);
+    const eta = pending === 0 ? "brak zaległości" : !scanAllowed || unavailable || !Number.isFinite(hours) || hours <= 0
+      ? "brak prognozy" : hours < 48 ? "ok. "+hours+" godz." : "ok. "+Math.ceil(hours/24)+" dni";
     const sourceLabel = {ok:"działa",running:"trwa odczyt",error:"błąd",blocked:"blokada",partial:"częściowo",idle:"brak zapytań",unavailable:"brak czytelnej odpowiedzi · kolejka zachowana"};
     const feeds = Object.entries(src.rss||{}).map(([name,ok])=>esc(name)+": "+(ok?"OK":"błąd")).join(" · ");
     const retries = Object.entries(src.rss_retry||{}).map(([name,state])=>esc(name)+": "+
@@ -953,6 +983,7 @@
         <p class="muted">Pierwsze sprawdzenie oznacza nowy wynik dla co najmniej jednego monitora od zmiany filtrów.</p>`:""}
       ${stats.source_history?.length?`<p>Problemy w ostatnich skanach (${stats.source_history.length}): ${issues||"brak"}</p>`:""}
       <p>Google Flights: ${sourceLabel[src.google]||"brak danych"} · ${dateTimeFmt(src.at)}<br>
+      ${src.google_incident_at?`<span class="scan-health-warning">Awaria od ${dateTimeFmt(src.google_incident_at)} · pełne skany po awarii: ${Number(src.google_clean_scans||0)}/2</span><br>`:""}
       Rainbow: ${Date.now()-Date.parse(stats.charters)>43200000?"nieaktualne · ":""}${dateTimeFmt(stats.charters)}<br>RSS: ${feeds||"brak danych"}</p>
       ${retries?`<p>Powtórki RSS: ${retries}</p>`:""}<h3>Monitory · ostatnie 24 h</h3>
       ${stats.rows.map(m=>{

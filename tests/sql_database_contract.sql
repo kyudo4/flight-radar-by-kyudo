@@ -150,6 +150,42 @@ alter table public.scan_runs add column due_count integer default 0,
   add column deferred_count integer default 0;
 \ir ../supabase/migrations/20261214000100_queue_recovery.sql
 \ir ../supabase/migrations/20261216000100_reduce_empty_refreshes.sql
+alter table public.user_matches alter column id set default gen_random_uuid(),
+  add column if not exists telegram_eligible boolean default false,
+  add column if not exists new_airline boolean default false,
+  add unique(user_id,monitor_id,offer_id);
+\ir ../supabase/migrations/20261219000100_recover_pending_alerts.sql
+begin;
+do $$
+declare u uuid:=gen_random_uuid(); m uuid:=gen_random_uuid(); f uuid:=gen_random_uuid();
+        x uuid; result jsonb;
+begin
+  insert into public.profiles(id) values(u);
+  insert into public.monitors(id,user_id,queue_generation) values(m,u,3);
+  insert into public.telegram_connections values(u,'test');
+  insert into public.flight_offers(id,route,origin,destination,travel_date,cabin,price_pln)
+    values(f,'WAW → BKK','WAW','BKK',current_date+10,'ECONOMY',1300);
+  result := public.reconcile_monitor_offers(m);
+  if result->'new_offer_ids' <> jsonb_build_array(f) then raise exception 'shared offer missing'; end if;
+  select id into x from public.user_matches where monitor_id=m and offer_id=f;
+  update public.user_matches set updated_at=now()-interval '1 hour' where id=x;
+  result := public.reconcile_monitor_offers(m);
+  if result->'new_offer_ids' <> '[]'::jsonb or result->'pending_offer_ids' <> jsonb_build_array(f)
+     or exists(select from public.user_matches where id=x and updated_at=now())
+    then raise exception 'lost alert after edit or needless rewrite'; end if;
+  insert into public.telegram_outbox(user_id,monitor_id,match_id,dedupe_key,price_pln,generation)
+    values(u,m,x,x::text||':1300:3',1300,3);
+  if public.reconcile_monitor_offers(m)->'pending_offer_ids' <> '[]'::jsonb
+    then raise exception 'duplicated queued alert'; end if;
+  update public.flight_offers set price_pln=1190,last_seen_at=now()-interval '25 hours' where id=f;
+  if public.reconcile_monitor_offers(m)->'pending_offer_ids' <> '[]'::jsonb
+    then raise exception 'stale alert'; end if;
+  update public.flight_offers set last_seen_at=now() where id=f;
+  update public.user_matches set notified_at=now() where id=x;
+  if public.reconcile_monitor_offers(m)->'pending_offer_ids' <> '[]'::jsonb
+    then raise exception 'already delivered first notification'; end if;
+end $$;
+rollback;
 begin;
 do $$
 begin

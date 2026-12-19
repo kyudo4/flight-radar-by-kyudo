@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from telegram_delivery import api, telegram
+import google_incidents
 
 CITIES = json.loads((Path(__file__).resolve().parents[1] / "site" / "airports.json").read_text())
 CITIES.update(WAW="Warszawa", GDN="Gdańsk", KTW="Katowice", POZ="Poznań", WRO="Wrocław",
@@ -67,11 +68,21 @@ def send(user,key,message,monitor=None,item=None):
         "parse_mode":"HTML","disable_web_page_preview":True})
     if not response or not response.get("ok"):
         raise RuntimeError("Telegram nie potwierdził wiadomości")
-    saved = api("PATCH","radar_receipts",body={"sent_at":datetime.now(timezone.utc).isoformat(),
-                "sent_price":(item or {}).get("price")},
-                params={"user_id":"eq."+user,"notice_key":"eq."+key,"token":"eq."+claim["token"]})
-    if not saved:
-        raise RuntimeError("Brak potwierdzenia zapisu wysyłki")
+    receipt = {"sent_at":datetime.now(timezone.utc).isoformat(), "sent_price":(item or {}).get("price")}
+    # Telegram has already accepted the message. Only retry the idempotent
+    # receipt, using the same ticket even if a database response was lost.
+    for delay in (0, 1, 3):
+        if delay:
+            time.sleep(delay)
+        try:
+            saved = api("PATCH","radar_receipts",body=receipt,
+                        params={"user_id":"eq."+user,"notice_key":"eq."+key,"token":"eq."+claim["token"]})
+            if not saved:
+                raise RuntimeError("Brak potwierdzenia zapisu wysyłki")
+            break
+        except Exception:
+            if delay == 3:
+                raise
     return True
 
 
@@ -136,8 +147,16 @@ def health(now):
     if problem:
         admins=api("GET","profiles",params={"role":"eq.admin","status":"eq.active","select":"id"})
         incident = (last or {}).get("started_at","missing")
-        if problem == "source":
-            incident = (last["sources"].get("google_incident_at") or incident)
+        if last and last["status"] == "blocked":
+            # The same outage can alternate between unreadable results,
+            # an explicit block and a late automatic restart. Recovery is
+            # still dispatched even when the warning has already been sent.
+            problem = "source"
+            incident = ((last.get("sources") or {}).get("google_incident_at")
+                        or google_incidents.previous_state(api).get("google_incident_at")
+                        or last.get("finished_at") or incident)
+        elif problem == "source":
+            incident = last["sources"].get("google_incident_at") or incident
         for admin in admins:
             send(admin["id"],"health:"+problem+":"+incident,
                  "⚠️ Flight Radar · "+detail)
