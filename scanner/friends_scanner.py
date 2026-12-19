@@ -258,7 +258,7 @@ def monitor_combinations(monitor, as_of_date=None):
 def task_from_item(item):
     return {"origin": item["origin"], "dest": item["destination"], "date": item["travel_date"],
             "return_date": item.get("return_date"), "trip_type": item.get("trip_type") or ("round_trip" if item.get("return_date") else "one_way"),
-            "cabin": item["cabin"], "item_ids": [item["id"]], "monitor_ids": [item["monitor_id"]],
+            "cabin": item["cabin"].lower().replace("_","-"), "item_ids": [item["id"]], "monitor_ids": [item["monitor_id"]],
             "user_ids": [item["user_id"]]}
 
 
@@ -723,7 +723,7 @@ def _select_fair_bucket(items, max_count, allowed_cabins, offset=0):
         return []
     def key(row):
         return (row["origin"], row["destination"], row["travel_date"],
-                row.get("return_date"), row["cabin"].lower().replace("_", "-"))
+                row.get("return_date") or "", row["cabin"].lower().replace("_", "-"))
 
     groups = defaultdict(list)
     first_reads = {}
@@ -738,6 +738,7 @@ def _select_fair_bucket(items, max_count, allowed_cabins, offset=0):
                 first_reads[mid] = row
     preferred = {key(row) for row in first_reads.values()}
     pools = defaultdict(list)
+    boosted = []
     for identity, rows in groups.items():
         good = [row for row in rows if not (row.get("last_report") or {}).get("failed")]
         if identity in preferred or any(row.get("recheck_at") for row in rows):
@@ -751,17 +752,38 @@ def _select_fair_bucket(items, max_count, allowed_cabins, offset=0):
         else:
             pool = "refresh"
         pools[pool].extend(rows)
+        if pool not in ("priority", "retry"):
+            for row in good:
+                wait = row.get("_wait_hours", 0)
+                if wait >= 24 or row.get("_dated"):
+                    boosted.append((not row.get("_dated"), -wait,
+                                    _queue_item_priority(row), identity, row["monitor_id"]))
     ordered = {}
     for name, rows in pools.items():
         selected = _rotate_bucket(rows, max_count, allowed_cabins)
         ordered[name] = list(reversed(dict.fromkeys(key(row) for row in selected)))
-    # Priority first, then 7/10 for new combinations. Unused slots spill over.
-    result = []
+    # Priority first; unused slots spill over to other available work.
+    # Borrow at most two new-query turns per cycle. Keep the protected
+    # retry/refresh turns and never spend both boosts on a single monitor.
+    boosts, used, owners = [], set(), set()
+    for *_, identity, mid in sorted(boosted):
+        if mid not in owners and identity not in used:
+            boosts.append(identity)
+            owners.update(row["monitor_id"] for row in groups[identity])
+            used.add(identity)
+    boosts.reverse()
+    result, chosen = [], set()
     for i in range(max_count):
-        slot = QUEUE_CYCLE[(offset + i) % len(QUEUE_CYCLE)]
-        for name in ("priority", slot, "new", "deal", "refresh", "retry"):
+        turn = (offset + i) % len(QUEUE_CYCLE)
+        slot = QUEUE_CYCLE[turn]
+        ordered["boost"] = boosts if turn in (0, 4) else []
+        for name in ("priority", "boost", slot, "new", "deal", "refresh", "retry"):
+            while ordered.get(name) and ordered[name][-1] in chosen:
+                ordered[name].pop()
             if ordered.get(name):
-                result.extend(groups[ordered[name].pop()])
+                identity = ordered[name].pop()
+                chosen.add(identity)
+                result.extend(groups[identity])
                 break
         else:
             break
@@ -1762,6 +1784,16 @@ def dated_hints(active_by_id):
             for x in r["items"]}
 
 
+def priority_context():
+    """Optional live ranking metadata. A missing migration must not stall scans."""
+    try:
+        rows = api("POST","rpc/radar_priority_context",body={})
+        return {r["monitor_id"]:r for r in rows}
+    except Exception as exc:
+        log("Standardowa rotacja monitorów: "+type(exc).__name__)
+        return {}
+
+
 def run_reserved_scan(remaining=None):
     now = datetime.utcnow()
     if RESERVED_RUN_ID:
@@ -1830,7 +1862,9 @@ def run_reserved_scan(remaining=None):
             rss.FEED_STATUS["Wskazówki"] = {"ok":False, "error":type(exc).__name__}
             records = []
     price_hints = set()
+    ranking = {}
     if all_due_items and os.getenv("USE_DATED_HINTS") == "true":
+        ranking = priority_context()
         try:
             price_hints = dated_hints(active_by_id)
         except Exception as exc:
@@ -1838,11 +1872,13 @@ def run_reserved_scan(remaining=None):
     for item in all_due_items:
         owner = active_by_id[item["monitor_id"]]
         item["user_id"] = owner["user_id"]
+        item["_wait_hours"] = ranking.get(owner["id"],{}).get("wait_hours",0)
         item["_monitor_checked"] = owner.get("last_scanned_at")
         item["_hint"] = (item["origin"], item["destination"], item["cabin"]) in hints
         if (item["monitor_id"], item["origin"], item["destination"], item["travel_date"],
                 item.get("return_date") or "", item["cabin"]) in price_hints:
             item["_hint"] = True
+            item["_dated"] = True
         item["_first_read"] = not owner.get("last_scanned_at") and not item.get("last_scanned_at")
     if os.getenv("WATCHDOG") == "true" or os.getenv("GITHUB_EVENT_NAME") == "schedule":
         limits = {"standard":min(16,limits["standard"]), "first":min(3,limits["first"])}
@@ -2022,6 +2058,9 @@ def run_reserved_scan(remaining=None):
                             report[reason] += 1
                             price = flight.get("price_pln")
                             budget = monitor["filters"].get("budget_pln")
+                            if (type(price) is int and price > 0 and
+                                    (trip_type(monitor["filters"]) == "one_way" or flight.get("round_trip_verified"))):
+                                report["lowest"] = min(price, report.get("lowest",price))
                             if added and price and budget and price <= 0.9 * float(budget):
                                 report["deal"] = 1
                             if reason in {"budget","duration","stops"} and price and price > 0:
@@ -2082,6 +2121,7 @@ def run_reserved_scan(remaining=None):
                                      scan_progress(len(all_tasks), len(tasks), completed_tasks))
                 log("Postęp skanu: wykonano %d/%d zaplanowanych zapytań, udane: %d, błędy źródła: %d, oferty: %d" % (
                     executed_count, len(tasks), successful_google_tasks, failed_google_tasks, offers_count))
+        google_matches = offers_count
         # RSS nie zużywa limitu zapytań Google, ale przechodzi ten sam filtr
         # dat, klasy, trasy i osobnych reguł Telegrama.
         rss_active = [m for m in active if trip_type(m.get("filters") or {}) == "one_way"]
@@ -2181,6 +2221,7 @@ def run_reserved_scan(remaining=None):
                         "first_checks": first_checks,
                         "refreshes": completed_tasks - first_checks,
                         "shared_savings": shared_savings,
+                        "matches": google_matches,
                         "route_hints": len(hints),
                         "recovery_stage": stage,
                         "google_errors": failed_google_tasks,

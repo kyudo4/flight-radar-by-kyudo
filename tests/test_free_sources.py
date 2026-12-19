@@ -34,6 +34,70 @@ def leg(a,b,day,minutes=700,price=1450):
 
 
 class FreeRadarTests(unittest.TestCase):
+    def test_calendar_recovery_waiting_and_exploration(self):
+        alt = ("GDN","KIX",*KEY[2:])
+        groups={("A",):{KEY},("B",):{alt}}
+        owners={KEY:[trip("a")],alt:[trip("b")]}
+        rank={"b":{"wait_hours":48,"failed_keys":[]}}
+        self.assertEqual(free_scan.choose_calendar(groups,owners,{},rank,0,{}),(("B",),"waiting"))
+        rank["a"]={"failed_keys":[list(KEY)]}
+        self.assertEqual(free_scan.choose_calendar(groups,owners,{alt:900},rank,3,{}),(("A",),"recovery"))
+        self.assertEqual({free_scan.choose_calendar(groups,owners,{},rank,i,{})[0] for i in [1,5]},set(groups))
+
+    def test_direct_check_skips_calendar_but_never_skips_pause(self):
+        with patch.dict(free_scan.os.environ,{"SERPAPI_KEY":"test"}), \
+             patch.object(free_scan,"verify") as verify, patch.object(providers,"calendar_prices") as calendar:
+            stats={}
+            args=([trip()],{KEY:[trip()]},{("A",):{KEY}},stats,2,{KEY:1500})
+            free_scan.run_serp(*args,True)
+            verify.assert_not_called()
+            free_scan.run_serp(*args,False)
+            self.assertEqual(stats["strategy"],"direct")
+            verify.assert_called_once_with(KEY,[trip()],"test",stats)
+            calendar.assert_not_called()
+
+    def test_periodic_repair_isolates_failed_monitor_without_provider_requests(self):
+        with patch.object(radar,"reconcile_existing_monitor_matches",side_effect=[TimeoutError(),{"one"},set()]), \
+             patch.object(radar,"fetch_preferences",return_value=[]) as prefs, \
+             patch.object(radar,"enqueue_reconciled_alerts",return_value=1) as enqueue, \
+             patch.object(providers,"get_json") as external:
+            stats={}
+            free_scan.review_matches([trip(),trip("friend"),trip("ok")],stats)
+            enqueue.assert_called_once_with(trip("friend"),{"one"},[])
+            prefs.assert_called_once()
+            external.assert_not_called()
+            self.assertEqual(stats,dict(reconciled=1,reconcile_errors=1))
+
+    def test_review_while_google_paused_cannot_call_external_sources(self):
+        latest = [{"stats":{"signals":2,"requests":3,"serpapi":"ok","aviasales":"ok"}}]
+        def db(method,path,body=None,params=None):
+            if path=="rpc/start_radar_batch":
+                return None
+            if path=="radar_batches":
+                if method=="PATCH":
+                    latest[0]=body
+                return latest
+            return []
+        with patch.dict(free_scan.os.environ,{"SERPAPI_KEY":"test","TRAVELPAYOUTS_TOKEN":"test"}), \
+             patch.object(radar,"api",side_effect=db),patch.object(radar,"google_scan_paused",return_value=True), \
+             patch.object(free_scan,"load_scope",return_value=([trip()],{},[])), \
+             patch.object(radar,"reconcile_existing_monitor_matches",return_value=set()) as reconcile, \
+             patch.object(providers,"get_json") as external:
+            free_scan.run(review=True)
+            free_scan.run(review=True)
+            external.assert_not_called()
+            reconcile.assert_called_once_with(trip())
+            self.assertEqual(latest[0]["stats"]["requests"],3)
+
+    def test_account_snapshot_keeps_only_quota_and_timestamp(self):
+        account=dict(plan_id="free",account_status="Active",plan_monthly_price=0,api_key="hidden",
+                     extra_credits=0,plan_searches_left=248,searches_per_month=250)
+        stats={}
+        with patch.object(providers,"get_json",return_value=account),patch.object(radar,"api") as reserve:
+            self.assertEqual(providers.account_snapshot("k",stats),248)
+            self.assertEqual(set(stats["account"]),{"at","limit","remaining"})
+            reserve.assert_not_called()
+
     def test_enable_new_source_only_once_mid_batch(self):
         baseline = dict(feeds=7, signals=2, verified=1, requests=2, invalid=0,
                         avia_calls=0, aviasales="missing", serpapi="ok")

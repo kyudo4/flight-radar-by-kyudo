@@ -161,6 +161,19 @@ class RadarTests(unittest.TestCase):
             self.assertEqual(claim["finished_at"],"is.null")
             self.assertIn("started_at",claim)
 
+    def test_price_hint_and_waiting_monitor_share_without_displacing_retries(self):
+        base = dict(origin="WAW",destination="BKK",cabin="economy",monitor_id="regular",user_id="a")
+        rows = [dict(base,id=str(i),travel_date=f"2027-01-{i:02}") for i in range(1,12)]
+        rows += [dict(base,id="old",travel_date="2027-01-20",monitor_id="old",_wait_hours=48,last_scanned_at="x"),
+                 dict(base,id="shared",travel_date="2027-01-11",monitor_id="second",user_id="b",_dated=True,cabin="ECONOMY"),
+                 dict(base,id="retry",travel_date="2027-01-25",last_report={"failed":1},_dated=True)]
+        tasks = scanner.tasks_from_items(scanner.select_scan_items(rows,10,0))
+        self.assertEqual(len(tasks),10)
+        self.assertCountEqual(tasks[0]["monitor_ids"],["regular","second"])
+        self.assertEqual(tasks[4]["item_ids"],["old"])
+        self.assertEqual(tasks[5]["item_ids"],["retry"])
+        self.assertEqual(len(set(t["date"] for t in tasks)),10)
+
     def test_single_slot_batches_resume_rotation_across_runs(self):
         base = dict(origin="WAW", destination="BKK", cabin="first", monitor_id="m")
         rows = [dict(base, id="new", travel_date="2027-01-01"),

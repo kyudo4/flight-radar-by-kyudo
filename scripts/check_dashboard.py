@@ -46,6 +46,9 @@ window.supabase={createClient(){return {
       then(ok,err){return Promise.resolve({data:data[table],error:null}).then(ok,err)}}; return q;
   },
   async rpc(name,p){
+    if(name==="radar_source_metrics") return {data:{reserved_day:3,reserved_month:5,
+      account:{limit:250,remaining:248,at:"2026-12-12T10:00:00Z"},
+      totals:{avia_calls:12,avia_prices:26,avia_signals:2,reconciled:2,errors:0}}};
     if(name==="radar_pilot_admin") return {data:{start:"2026-12-10T12:00:00Z",end:"2026-12-17T12:00:00Z",
       report:{batches:8,incomplete:0,alerts:2,charters:0,scans:3,checked:4,google_ok:1,rainbow:7,rss_ok:8,
       signals:1,calendar_dates:0,verified:0,requests:0},last:{serpapi:"missing",aviasales:"missing"}}};
@@ -68,7 +71,7 @@ window.supabase={createClient(){return {
       travel_date:"2027-01-30",verification_status:"verified",last_seen_at:"2026-12-12T10:00:00Z"}]};
     if(p.p_query==="Bangkok") await new Promise(resolve=>window.releaseFirst=resolve);
   } return {data:name==="get_monitor_scan_progress"?{total_count:9,recent_count:p.p_monitor_id==="round"?0:4,scanned_count:5,
-    failed:1,due_count:3,budget:7}:[],error:null};}
+    failed:1,due_count:3,budget:7,lowest:1100,hours:24}:[],error:null};}
 }}};
 """
 
@@ -111,6 +114,8 @@ def run():
             expect(page.locator("html")).to_have_attribute("data-last-query","GDN")
             page.get_by_role("button",name="Moje monitory").click()
             expect(page.locator("#monitorList")).to_contain_text("Tajlandia")
+            expect(page.locator(".observations").first).to_contain_text("Najniższa cena przed filtrami")
+            expect(page.locator(".observations").first.locator("dd")).to_have_text(["4 / 9","4","3","1100 zł"])
             expect(page.locator("#newMonitorButton")).to_be_disabled()
             page.locator("#monitorList button[data-action=edit]").first.click()
             page.locator("input[name=monitorCabin][value=BUSINESS]").check()
@@ -201,7 +206,11 @@ def run():
             expect(page.locator("#adminHealth")).to_contain_text("pierwsze sprawdzenia: 3 · odświeżenia: 2")
             expect(page.locator(".radar-metrics").first).to_contain_text("1/1")
             expect(page.locator(".radar-metrics").last).to_contain_text("ok. 15 godz.")
+            expect(page.locator("#adminHealth")).to_contain_text("orientacyjnie do")
             expect(page.locator("#pilotReport")).to_contain_text("SerpApi: brak klucza")
+            expect(page.locator("#pilotReport")).to_contain_text("wykorzystano 2 z 250")
+            expect(page.locator("#pilotReport")).to_contain_text("3/8 w 24 h")
+            expect(page.locator("#adminHealth")).to_contain_text("Bez aktualnych ofert: 0 z 1")
             expect(page.locator("#pilotReport")).not_to_contain_text("NaN")
             expect(page.locator("#adminHealth .health-row")).to_contain_text("62,5%")
             expect(page.locator("#adminHealth .health-row progress")).to_have_attribute("value","5")
@@ -222,6 +231,7 @@ def run():
             expect(page.locator("#scanPause")).to_contain_text("czas w Polsce")
             expect(page.locator("#adminHealth")).to_contain_text("pełne skany po awarii: 0/2")
             expect(page.locator("#adminHealth")).to_contain_text("brak prognozy")
+            expect(page.locator("#adminHealth")).not_to_contain_text("orientacyjnie do")
             for button in ("scanDueButton","scanErrorsButton","scanFullButton"):
                 expect(page.locator("#"+button)).to_be_disabled()
             assert not requests

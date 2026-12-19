@@ -2,7 +2,7 @@
 import json
 import re
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timezone
 import urllib.parse
 import urllib.request
 
@@ -88,7 +88,7 @@ class QuotaStop(Exception):
     pass
 
 
-def search(secret, stats, params):
+def account_snapshot(secret, stats):
     account = get_json("https://serpapi.com/account.json", {"api_key": secret})
     if not (str(account.get("account_status")).lower() == "active"
             and account.get("plan_monthly_price") == 0
@@ -96,7 +96,17 @@ def search(secret, stats, params):
             and positive(account.get("searches_per_month")) and account["searches_per_month"] <= 250
             and account.get("extra_credits") == 0):
         raise QuotaStop("not_free")
-    if not positive(account.get("plan_searches_left")) or account["plan_searches_left"] <= 2:
+    remaining = account.get("plan_searches_left")
+    if type(remaining) is int and 0 <= remaining <= account["searches_per_month"]:
+        stats["account"] = {"limit": account["searches_per_month"], "remaining": remaining,
+                            "at": datetime.now(timezone.utc).isoformat()}
+    else:
+        raise QuotaStop("limit")
+    return remaining
+
+
+def search(secret, stats, params):
+    if account_snapshot(secret, stats) <= 2:
         raise QuotaStop("limit")
     if radar.api("POST", "rpc/take_radar_search", body={}) is not True:
         raise QuotaStop("paused_or_limit")

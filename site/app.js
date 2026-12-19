@@ -345,17 +345,33 @@
     return info.near_misses.map(x=>`<p class="field-help">${labels[x.reason]||"Poza filtrem"}: ${esc(x.origin)} → ${esc(x.destination)} · ${dateFmt(x.travel_date)}${x.return_date?" – "+dateFmt(x.return_date):""} · ${money(x.price)}</p>`).join("");
   }
 
+  function observationSummary(progress) {
+    if (!progress?.total_count) return '<p class="field-help">Trwa przygotowanie kolejki.</p>';
+    const never = Math.max(0,Number(progress.total_count)-Number(progress.scanned_count||0));
+    const lowest = Number(progress.lowest);
+    return `<dl class="observations">
+      <dt>Sprawdzono w 24 h</dt><dd>${Number(progress.recent_count||0)} / ${Number(progress.total_count)}</dd>
+      <dt>Czeka na pierwszy odczyt</dt><dd>${never}</dd>
+      <dt>W kolejce teraz, z powtórkami</dt><dd>${Number(progress.due_count||0)}</dd>
+      ${lowest>0?`<dt>Najniższa cena przed filtrami · 24 h</dt><dd>${money(lowest)}</dd>`:""}
+    </dl>`;
+  }
+
   function scanBreakdown(progress) {
     if (!progress?.total_count || progress.recent_count == null) return "";
     const reasons = [["budget","cena"],["duration","czas lotu"],["stops","przesiadki"],["airline","linie"],
       ["unconfirmed","niepotwierdzony powrót"]].filter(([key])=>progress[key]>0)
-      .map(([key,title])=>title+": "+Number(progress[key])).join(" · ");
+      .sort(([a],[b])=>progress[b]-progress[a])
+      .map(([key,title])=>`<li>${title}: <b>${Number(progress[key])}</b></li>`);
     const summary = ["Sprawdzone w 24 h: "+Number(progress.recent_count)+" z "+Number(progress.total_count),
       "Nigdy niesprawdzone: "+Math.max(0,Number(progress.total_count)-Number(progress.scanned_count)),
       "Błędy odczytu lub zapisu: "+Number(progress.failed||0), "Bez lotów: "+Number(progress.no_flights||0)];
-    return `<details class="scan-error-details"><summary>Pokrycie i powody odrzucenia</summary>
-      <p>${summary.join(" · ")}</p><p>Ostatnie wyniki dla każdej kombinacji: pasujące oferty: ${Number(progress.matched||0)}.
-      ${reasons ? "Odrzucone oferty: "+reasons+"." : ""} Liczymy pierwszy powód odrzucenia. Dane zbieramy od wdrożenia raportów.</p></details>`;
+    return `<details class="scan-error-details scan-reasons"><summary>Pokrycie i powody odrzucenia${progress.hours===24?" · 24 h":""}</summary>
+      <ul>${summary.map(x=>"<li>"+x+"</li>").join("")}</ul>
+      <strong>Pasujące wyniki: ${Number(progress.matched||0)}</strong>
+      ${reasons.length?"<p>Odrzucone oferty:</p><ul>"+reasons.join("")+"</ul>":"<p>Brak zarejestrowanych odrzuceń.</p>"}
+      Liczymy pierwszy powód odrzucenia każdej oferty z ostatniego raportu dla danej kombinacji.
+      </details>`;
   }
 
   async function loadSignals(serial,owner) {
@@ -395,13 +411,44 @@
     show("signalBox",entries.length>0);
   }
 
+  function sourceMetrics(metrics) {
+    if (!metrics?.totals) return '<p class="muted">Statystyki źródeł są chwilowo niedostępne.</p>';
+    const t=metrics.totals, g=metrics.google||{}, a=metrics.account, current=metrics.latest||{};
+    const num=value=>Number.isFinite(+value) && value!=null ? Number(value).toLocaleString("pl-PL") : "—";
+    const strategy={rotation:"nowe terminy",recovery:"trasa z błędami",waiting:"monitor bez ofert",
+      direct:"weryfikacja wskazówki",signal:"kalendarz dla wskazówki"};
+    const quota=a && a.limit>0 && a.remaining>=0 && a.remaining<=a.limit
+      ? `<span>Konto: wykorzystano ${num(a.limit-a.remaining)} z ${num(a.limit)} · pozostało ${num(a.remaining)}</span>
+        <small>Stan u dostawcy: ${dateTimeFmt(a.at)}</small>`
+      : "<small>Brak potwierdzonego odczytu konta.</small>";
+    return `<h3>Źródła · ostatnie 7 dni</h3>
+      <div class="source-metrics">
+        <section><b>Google Flights</b>
+          <span>Skany z odczytem: ${num(g.read)} / ${num(g.scans)}</span>
+          <span>Sprawdzenia: ${num(g.checked)} · dopasowania: ${num(g.matches)}</span>
+          <small>Wspólne zapytania oszczędziły ${num(g.saved)} dodatkowych sprawdzeń.</small></section>
+        <section><b>SerpApi · Free</b>${quota}
+          <span>Próby radaru: ${num(metrics.reserved_day)}/8 w 24 h · ${num(metrics.reserved_month)}/240 w 31 dni</span>
+          <span>Wskazówki: ${num(t.calendar_signals)} · potwierdzenia: ${num(t.verified)}</span>
+          ${strategy[current.strategy]?"<small>Ostatni wybór: "+esc(strategy[current.strategy])+"</small>":""}
+          <small>Radar rezerwuje też próby, których dostawca może nie naliczyć.</small></section>
+        <section><b>Travelpayouts · Aviasales</b><span>Udane odczyty: ${num(t.avia_calls)} · ceny dla tras i dat: ${num(t.avia_prices)}</span>
+          <span>Wskazówki po filtrach: ${num(t.avia_signals)}</span><small>Ceny orientacyjne, bez potwierdzenia.</small></section>
+        <section><b>RSS i czartery</b><span>Artykuły: ${num(t.rss_articles)} · wskazówki: ${num(t.rss_signals)}</span>
+          <span>Wysłane alerty czarterowe: ${num(metrics.charters)}</span></section>
+      </div>
+      <span>Kontrola brakujących alertów: ${num(t.reconciled)} dodano do wysyłki · błędy: ${num(t.errors)}</span>
+      <small>Wyniki zawierają powtórki i dopasowania do wielu monitorów. Nowe liczniki działają od wdrożenia.</small>`;
+  }
+
   async function loadPilot(owner) {
     try {
-      const {data:p,error}=await client.rpc("radar_pilot_admin");
+      const [{data:p,error},metrics]=await Promise.all([client.rpc("radar_pilot_admin"),
+        Promise.resolve(client.rpc("radar_source_metrics")).catch(()=>({data:null}))]);
       if(error || !p?.report || owner!==user?.id || profile?.role!=="admin") return;
       const r=p.report, last=p.last||{};
       const label=value=>({missing:"brak klucza",idle:"brak tras",ok:"działa",error:"brak odczytu",
-        partial:"częściowy odczyt",not_free:"plan niepotwierdzony — wyłączone",paused:"przerwa po blokadzie",
+        partial:"częściowy odczyt",running:"w trakcie",not_free:"plan niepotwierdzony — wyłączone",paused:"przerwa po blokadzie",
         paused_or_limit:"przerwa lub limit",limit:"limit darmowy"}[value]||"brak danych");
       $("pilotReport").innerHTML=`<section class="health-row">
         <h3>Test źródeł · 7 dni · ${p.complete?"zakończony":"w toku"}</h3>
@@ -414,7 +461,8 @@
         <small>Ostatni pomiar źródeł dodatkowych: ${dateTimeFmt(last.at)}</small>
         ${last.combinations!=null?`<span>${+last.monitors} monitorów · ${+last.combinations} kombinacji · ${+last.calendar_groups} grup w kalendarzu (plan, nie wykonane zapytania)</span>`:""}
         <span>SerpApi: ${label(last.serpapi)} · Aviasales: ${label(last.aviasales)}</span>
-        <small>Zapytania SerpApi w teście: ${+r.requests}. Limit: 8 w 24 h i 240 w 31 dni.</small>
+        <small>Próby wyszukiwania SerpApi w teście: ${+r.requests}.</small>
+        ${sourceMetrics(metrics.data)}
         </section>`;
     } catch { /* Retain the most recent report across a transient outage. */ }
   }
@@ -521,7 +569,6 @@
     const nextScan = m.status === "active" ? (!m.next_scan_at || Date.parse(m.next_scan_at) <= Date.now() ? "Czeka na skan" :
       `Następne sprawdzenie od: ${dateTimeFmt(m.next_scan_at)}`) : "Skan wstrzymany";
     const progress = monitorProgress[m.id];
-    const queueLabel = progress && Number(progress.total_count) ? `Kolejka: ${Number(progress.due_count || 0).toLocaleString("pl-PL")}/${Number(progress.total_count).toLocaleString("pl-PL")} oczekuje` : "Kolejka: przygotowywanie";
     const airlineRules = [(f.preferred_airlines || []).length ? `Preferowane: ${(f.preferred_airlines || []).join(", ")}` : "", (f.excluded_airlines || []).length ? `Wykluczone: ${(f.excluded_airlines || []).join(", ")}` : ""].filter(Boolean).join(" · ");
     const durationLabel = f.max_duration_h ? `maks. ${esc(f.max_duration_h)}h` : "bez limitu czasu";
     const dateLabel = f.trip_type === "round_trip" ? `${dateFmt(f.from)}–${dateFmt(f.to)} · powrót ${dateFmt(f.return_from)}–${dateFmt(f.return_to)}` : `${dateFmt(f.from)}–${dateFmt(f.to)}`;
@@ -533,8 +580,8 @@
       <div><strong>${info ? "Aktualne oferty: "+Number(info.offers) : "Pobieranie statystyk niedostępne"}</strong>
       ${info?.cheapest ? "<strong>od "+money(info.cheapest)+"</strong>" : ""}</div>
       ${percent!=null ? `<div><span>Pokrycie w 24 h</span><b>${percent}%</b></div><progress aria-label="Pokrycie w 24 godziny" max="100" value="${percent}"></progress>`:""}
-      ${coverageNote(progress)}${nearMiss(info)}</div>` : "";
-    return `<article class="monitor-card"><div class="monitor-card-head"><div><h3>${esc(m.name)}</h3><div class="monitor-route">${esc(route)}</div></div><span class="monitor-status ${m.status === "active" ? "status-active" : "status-suspended"}">${m.status === "active" ? "Aktywny" : "Wstrzymany"}</span></div><div class="monitor-info"><div class="monitor-info-row"><span>Klasa</span><strong>${esc(cabinLabel || "—")}</strong></div><div class="monitor-info-row"><span>Daty</span><strong>${esc(dateLabel)}</strong></div><div class="monitor-info-row"><span>Budżet</span><strong>Do ${esc(f.budget_pln ?? "—")} PLN</strong></div><div class="monitor-info-row"><span>Lot</span><strong>${durationLabel} · maks. ${esc(f.max_stops ?? "—")} przesiad.</strong></div><div class="monitor-info-row"><span>Telegram</span><strong>Wszystkie oferty spełniające filtry</strong></div>${airlineRules ? `<div class="monitor-info-row monitor-info-wide"><span>Linie</span><strong>${esc(airlineRules)}</strong></div>` : ""}<div class="monitor-info-row monitor-info-wide"><span>Status skanu</span><strong>${esc(nextScan)}${m.last_scanned_at?" · Ostatnio: "+esc(dateTimeFmt(m.last_scanned_at)):""}</strong></div></div>${meter}${m.status==="active"?routePanel(m):""}${scanBreakdown(progress).replace("<p>", "<p>"+esc(queueLabel)+" · ")}<div class="card-actions">${m.status==="active"?`<button class="open-results" data-open-monitor="${m.id}">Zobacz oferty</button>`:""}${clone}<button data-action="edit" data-id="${m.id}">Edytuj</button><button data-action="pause" data-id="${m.id}" data-status="${m.status}">${m.status === "active" ? "Wstrzymaj" : "Wznów"}</button><button data-action="delete" data-id="${m.id}">Usuń</button></div></article>`;
+      ${observationSummary(progress)}${coverageNote(progress)}${nearMiss(info)}</div>` : "";
+    return `<article class="monitor-card"><div class="monitor-card-head"><div><h3>${esc(m.name)}</h3><div class="monitor-route">${esc(route)}</div></div><span class="monitor-status ${m.status === "active" ? "status-active" : "status-suspended"}">${m.status === "active" ? "Aktywny" : "Wstrzymany"}</span></div><div class="monitor-info"><div class="monitor-info-row"><span>Klasa</span><strong>${esc(cabinLabel || "—")}</strong></div><div class="monitor-info-row"><span>Daty</span><strong>${esc(dateLabel)}</strong></div><div class="monitor-info-row"><span>Budżet</span><strong>Do ${esc(f.budget_pln ?? "—")} PLN</strong></div><div class="monitor-info-row"><span>Lot</span><strong>${durationLabel} · maks. ${esc(f.max_stops ?? "—")} przesiad.</strong></div><div class="monitor-info-row"><span>Telegram</span><strong>Wszystkie oferty spełniające filtry</strong></div>${airlineRules ? `<div class="monitor-info-row monitor-info-wide"><span>Linie</span><strong>${esc(airlineRules)}</strong></div>` : ""}<div class="monitor-info-row monitor-info-wide"><span>Status skanu</span><strong>${esc(nextScan)}${m.last_scanned_at?" · Ostatnio: "+esc(dateTimeFmt(m.last_scanned_at)):""}</strong></div></div>${meter}${m.status==="active"?routePanel(m):""}${m.status==="active"?scanBreakdown(progress):""}<div class="card-actions">${m.status==="active"?`<button class="open-results" data-open-monitor="${m.id}">Zobacz oferty</button>`:""}${clone}<button data-action="edit" data-id="${m.id}">Edytuj</button><button data-action="pause" data-id="${m.id}" data-status="${m.status}">${m.status === "active" ? "Wstrzymaj" : "Wznów"}</button><button data-action="delete" data-id="${m.id}">Usuń</button></div></article>`;
   }
 
   function updateRoundTripFields() {
@@ -1046,7 +1093,8 @@
     const rate = completed / 24;
     const hours = Math.ceil(pending / rate);
     const src = stats.sources || {}, timer=stats.timer || {};
-    const unavailable = ["unavailable","blocked"].includes(src.google) || ["error","blocked"].includes(scans[0]?.status);
+    const unavailable = ["unavailable","blocked"].includes(src.google) || ["error","blocked"].includes(scans[0]?.status) ||
+      (src.at && Date.now()-Date.parse(src.at)>24*3600000);
     const eta = pending === 0 ? "brak zaległości" : !scanAllowed || unavailable || !Number.isFinite(hours) || hours <= 0
       ? "brak prognozy" : hours < 48 ? "ok. "+hours+" godz." : "ok. "+Math.ceil(hours/24)+" dni";
     const sourceLabel = {ok:"działa",running:"trwa odczyt",error:"błąd",blocked:"blokada",partial:"częściowo",idle:"brak zapytań",unavailable:"brak czytelnej odpowiedzi · kolejka zachowana"};
@@ -1056,6 +1104,9 @@
     const late = !timer.tick || (timer.waiting && Date.now()-Date.parse(timer.tick)>180000) || Date.now()-Date.parse(timer.tick)>25*60000;
     const active=new Set(stats.rows.map(m=>m.user_id));
     const withOffers=new Set(stats.rows.filter(m=>m.found>0).map(m=>m.user_id));
+    const empty=stats.rows.filter(m=>Number(m.found)===0);
+    const byAttention=[...stats.rows].sort((a,b)=>Number(a.found>0)-Number(b.found>0) ||
+      Number(b.failed||0)-Number(a.failed||0) || Number(b.unchecked||0)-Number(a.unchecked||0));
     const waiting=stats.rows.reduce((n,m)=>n+Number(m.due||0),0);
     const incomplete=stats.rows.filter(m=>!m.total||m.recent<m.total).length;
     const failures={};
@@ -1078,6 +1129,8 @@
         <div><strong>${Number.isFinite(rate)?rate.toLocaleString("pl-PL",{maximumFractionDigits:2}):"—"}</strong>zapytań na godzinę z przerwami</div>
         <div><strong>${eta}</strong>na obecną kolejkę</div>
       </div>
+      ${pending>0 && scanAllowed && !unavailable && rate>0 && Number.isFinite(hours)
+        ?`<p>Obecna kolejka · orientacyjnie do ${dateTimeFmt(Date.now()+hours*3600000)}</p>`:""}
       <p class="muted">Szacunek przy tempie z ostatnich 24 h, bez nowych zadań i odświeżeń. Jedno zapytanie może obsłużyć kilka monitorów.</p>
       ${src.first_checks!=null?`<p>Ostatni skan · pierwsze sprawdzenia: ${Number(src.first_checks)} · odświeżenia: ${Number(src.refreshes)} · dodatkowe pozycje sprawdzone wspólnie: ${Number(src.shared_savings)}</p>
         <p class="muted">Pierwsze sprawdzenie oznacza nowy wynik dla co najmniej jednego monitora od zmiany filtrów.</p>`:""}
@@ -1086,11 +1139,13 @@
       ${src.google_incident_at?`<span class="scan-health-warning">Awaria od ${dateTimeFmt(src.google_incident_at)} · pełne skany po awarii: ${Number(src.google_clean_scans||0)}/2</span><br>`:""}
       Rainbow: ${Date.now()-Date.parse(stats.charters)>43200000?"nieaktualne · ":""}${dateTimeFmt(stats.charters)}<br>RSS: ${feeds||"brak danych"}</p>
       ${retries?`<p>Powtórki RSS: ${retries}</p>`:""}<h3>Monitory · ostatnie 24 h</h3>
-      ${stats.rows.map(m=>{
+      <p class="${empty.length?"scan-health-warning":"muted"}">Bez aktualnych ofert: ${empty.length} z ${stats.rows.length}. ${empty.length?"Pokazane na początku listy.":""}</p>
+      ${byAttention.map(m=>{
         const u=users.find(u=>u.id===m.user_id);
         const overdue=Date.now()-Date.parse(m.checked||m.created_at)>8*3600000;
         const pct = m.total ? (100*m.recent/m.total).toLocaleString("pl-PL",{maximumFractionDigits:2})+"%" : "brak kombinacji";
         return `<div class="health-row"><strong>${esc(u?.display_name || u?.email || "Użytkownik")} · ${esc(m.name)}</strong>
+          ${Number(m.found)===0?`<span class="scan-health-warning">Bez ofert · ${!m.total?"przygotowanie kolejki":m.failed?"błędy odczytu":m.recent<m.total?"niepełne pokrycie":"brak aktualnych dopasowań"}</span>`:""}
           <span>Pokrycie: ${pct} · ${Number(m.recent)}/${Number(m.total)}</span>
           <progress aria-label="Pokrycie w ciągu 24 godzin" value="${Number(m.recent)}" max="${Number(m.total)||1}"></progress>
           <span>W kolejce: ${Number(m.due)} · nigdy niesprawdzone od zmiany filtrów: ${m.unchecked==null?"—":Number(m.unchecked)} · błędy: ${Number(m.failed)}</span>

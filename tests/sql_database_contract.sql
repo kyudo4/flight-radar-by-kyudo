@@ -156,6 +156,41 @@ alter table public.user_matches alter column id set default gen_random_uuid(),
   add unique(user_id,monitor_id,offer_id);
 \ir ../supabase/migrations/20261219000100_recover_pending_alerts.sql
 \ir ../supabase/migrations/20261219000200_free_radar.sql
+\ir ../supabase/migrations/20261219000300_source_insights.sql
+-- Use the real filter function instead of the permissive stub for this
+-- cross-monitor scenario. Restore the rest of the fixtures on rollback.
+begin;
+\ir ../supabase/migrations/20260805000500_alert_delivery_and_filter_integrity.sql
+do $$
+declare u uuid; m uuid; f uuid:=gen_random_uuid(); prefs jsonb; result jsonb;
+begin
+ insert into public.flight_offers(id,route,origin,destination,travel_date,return_date,trip_type,
+     cabin,price_pln,stops,duration_minutes,raw)
+   values(f,'GDN → KIX','GDN','KIX',current_date+10,current_date+24,'round_trip',
+     'ECONOMY',4500,1,1040,'{"return_duration_h":19,"return_stops":1,"round_trip_verified":true}');
+ for i in 1..5 loop
+   u:=gen_random_uuid(); m:=gen_random_uuid();
+   insert into public.profiles(id) values(u);
+   insert into public.telegram_connections values(u,'local-test');
+   prefs:=jsonb_build_object('trip_type','round_trip','origins',array['GDN'],'destinations',array['KIX'],
+     'from',current_date+9,'to',current_date+11,'return_from',current_date+20,'return_to',current_date+26,
+     'cabins',array['ECONOMY'],'max_stops',1,'budget_pln',case when i=3 then 4000 else 5000 end,
+     'max_duration_h',case when i=4 then 18 else 20 end);
+   insert into public.monitors(id,user_id,filters,status,created_at)
+     values(m,u,prefs,case when i=5 then 'paused' else 'active' end,now()-interval '50 hours');
+   result:=public.reconcile_monitor_offers(m);
+   if jsonb_array_length(result->'new_offer_ids') is distinct from (case when i<=2 then 1 else 0 end)
+      then raise exception 'wrong shared assignment %',i; end if;
+   if public.reconcile_monitor_offers(m)->'new_offer_ids'<>'[]'::jsonb then raise exception 'replayed match'; end if;
+   if i<=2 and not exists(select from public.radar_priority_context() where monitor_id=m and wait_hours=0)
+      then raise exception 'offer did not reset priority'; end if;
+   if i in (3,4) and not exists(select from public.radar_priority_context() where monitor_id=m and wait_hours=50)
+      then raise exception 'starved filter missing'; end if;
+ end loop;
+ if (select count(distinct user_id) from public.user_matches where offer_id=f)<>2
+    then raise exception 'shared offer lost or leaked'; end if;
+end $$;
+rollback;
 begin;
 do $$
 declare u uuid:=gen_random_uuid(); i integer;
@@ -431,11 +466,13 @@ end $$;
 rollback;
 select public.sync_monitor_scan_items(
   '10000000-0000-0000-0000-000000000001',
-  '[{"origin":"WAW","destination":"NRT","travel_date":"2026-10-01","return_date":null,"trip_type":"one_way","cabin":"economy"}]'::jsonb
+  jsonb_build_array(jsonb_build_object('origin','WAW','destination','NRT','travel_date',current_date+10,
+                                      'return_date',null,'trip_type','one_way','cabin','economy'))
 );
 select public.sync_monitor_scan_items(
   '10000000-0000-0000-0000-000000000001',
-  '[{"origin":"WAW","destination":"NRT","travel_date":"2026-10-01","return_date":null,"trip_type":"one_way","cabin":"economy"}]'::jsonb
+  jsonb_build_array(jsonb_build_object('origin','WAW','destination','NRT','travel_date',current_date+10,
+                                      'return_date',null,'trip_type','one_way','cabin','economy'))
 );
 do $$ begin
   if (select count(*) from public.monitor_scan_items
@@ -456,9 +493,20 @@ begin
  select id into strict q from public.monitor_scan_items where monitor_id=m;
  if public.finish_radar_task(jsonb_build_array(jsonb_build_object('id',q,'generation',1,'report','{}'::jsonb)),false,now())<>0
  then raise exception 'old task overwrote edited monitor'; end if;
- perform public.finish_radar_task_and_check_pause(jsonb_build_array(jsonb_build_object('id',q,'generation',0,'report','{"budget":4}'::jsonb)),false,now());
+ perform public.finish_radar_task_and_check_pause(jsonb_build_array(jsonb_build_object('id',q,'generation',0,'report','{"budget":4,"lowest":2300}'::jsonb)),false,now());
  if (public.get_monitor_scan_progress(m)->>'budget')::int is distinct from 4
  then raise exception 'missing report'; end if;
+ if (public.get_monitor_scan_progress(m)->>'lowest')::int is distinct from 2300
+    or public.get_monitor_scan_progress(gen_random_uuid()) is not null
+    or public.radar_source_metrics() is not null
+    or has_function_privilege('authenticated','public.radar_priority_context()','execute')
+    then raise exception 'incorrect diagnostics or privilege leak'; end if;
+ update public.monitor_scan_items set last_scanned_at=now()-interval '25 hours' where id=q;
+ if public.get_monitor_scan_progress(m)->>'lowest' is not null
+    or (public.get_monitor_scan_progress(m)->>'budget')::int<>0 then raise exception 'stale diagnostics'; end if;
+ update public.monitor_scan_items set last_report='{"failed":1}'::jsonb where id=q;
+ if not exists(select from public.radar_priority_context() where monitor_id=m and jsonb_array_length(failed_keys)=1)
+ then raise exception 'missing recovery key'; end if;
  update public.monitor_scan_items set queue_generation=1 where id=q;
  if exists(select from public.monitor_scan_items where id=q and last_report is not null)
  then raise exception 'old diagnostics after monitor edit'; end if;
@@ -496,6 +544,11 @@ begin
  if public.consume_radar_tick(u) is distinct from 'scan' or public.consume_radar_tick(u) is not null then raise exception 'timer replay'; end if;
  update public.profiles set role='admin' where id=u;
  if public.radar_admin()->'rows' is null then raise exception 'admin'; end if;
+ insert into public.radar_search_budget(taken_at) values(now()),(now()-interval '5 days');
+ insert into public.radar_batches(slot,stats) values(1,'{"aviasales_signals":2,"requests":1,"verified":1}');
+ r:=public.radar_source_metrics();
+ if (r->>'reserved_day')::int is distinct from 1 or (r->>'reserved_month')::int is distinct from 2
+    or (r#>>'{totals,avia_signals}')::int is distinct from 2 then raise exception 'wrong source metrics'; end if;
  update public.profiles set role='user' where id=u;
  insert into public.telegram_outbox(user_id,monitor_id,match_id,chat_id,generation,price_pln)
  values(u,m,x,'test',0,1200),(u,m,x,'test',1,1200),(u,m,x,'test',0,900);

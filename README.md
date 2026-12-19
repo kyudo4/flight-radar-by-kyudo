@@ -322,9 +322,19 @@ i panel podpowiedzi. Opcjonalne sekrety GitHub Actions (nigdy w site/config.js):
   orientacyjne dla Economy, lotniska i daty sprawdzane po obu stronach.
 - `SERPAPI_KEY`: wyłącznie dedykowany plan Free bez płatnych kredytów.
   Sprawdzamy konto przed każdym wyszukiwaniem. Maksymalnie 8 na 24 h i 240
-  na 31 dni, łącznie dla wszystkich monitorów i ponowień. Jeden kalendarz
-  w rotacji co 6 h; pełna weryfikacja wybranego terminu to dodatkowe
-  zapytania. Nie jest to pełne pokrycie. Brak danych nie jest brakiem lotów.
+  na 31 dni, łącznie dla wszystkich monitorów i ponowień. Dwa z czterech
+  okien na dobę mogą pominąć kalendarz, aby od razu sprawdzić cenę z Aviasales.
+  Jedno okno rotuje po wszystkich grupach, a jedno uwzględnia błędy Google.
+  Pełna weryfikacja terminu to dodatkowe zapytania. Brak danych nie jest
+  brakiem lotów. Licznik lokalnych prób nie jest rachunkiem od dostawcy.
+
+Od migracji 20261219000300 co 6 h dodatkowy przebieg sprawdza również
+brakujące powiązania zapisanych ofert i powiadomienia, także podczas pauzy.
+Ta kontrola nie odpytuje Google i nie zwiększa pokrycia. Kolejka główna
+może przeznaczyć 2 z 10 miejsc na dokładne wskazówki i monitory bez wyników
+od doby. Wspólne trasy, daty i klasy są pobierane raz; filtry, oceny
+i deduplikacja powiadomień pozostają osobne. Diagnostyka odrzuceń i minimum
+ceny obejmuje ostatnie raporty z 24 h, nie archiwum cen.
 
 Artykuły i wstępne ceny wygasają po 12 h od odczytu. Nie zmieniają pokrycia
 kolejki. Potwierdzone odczyty trasy mogą uruchomić zwykłą wysyłkę.

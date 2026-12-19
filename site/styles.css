@@ -74,6 +74,16 @@ summary{cursor:pointer;color:var(--ink);font-weight:650;padding:7px 0}
 .health-row small,.comparison{color:var(--muted);font-size:13px}
 .health-row progress{display:block;width:100%;height:9px;accent-color:var(--primary,#2864f0);margin:2px 0 6px}
 .health-panel .radar-metrics strong{line-height:1.25}
+.observations{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 12px;align-items:baseline;font-size:13px;margin:12px 0 0}
+.observations dt{color:var(--muted)}
+.observations dd{font-weight:700;text-align:right;margin:0}
+.scan-reasons{font-size:13px;margin-block:10px;line-height:1.6}
+.scan-reasons summary{font-weight:700;color:var(--ink);cursor:pointer}
+.scan-reasons ul{margin:6px 0;padding-inline-start:18px}
+.source-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:10px}
+.source-metrics section{display:grid;align-content:start;gap:5px;border:1px solid var(--line);border-radius:12px;background:var(--bg);padding:12px;min-width:0}
+.source-metrics b{font-size:15px}
+.source-metrics span,.source-metrics small{font-size:13px}
 .fare-days{display:grid;grid-template-columns:repeat(auto-fit,minmax(102px,1fr));gap:7px}
 .fare-days button{display:grid;gap:4px;padding:10px 6px;border:1px solid var(--line);background:var(--card);border-radius:12px;color:var(--ink);font-size:13px}
 .fare-days strong{font-size:16px}

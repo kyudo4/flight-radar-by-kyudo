@@ -1,4 +1,5 @@
 """Independent, low-volume sources; never mark Google's queue as scanned."""
+import hashlib
 import os
 import time
 from collections import defaultdict
@@ -21,13 +22,15 @@ def rotated(groups, offset, limit):
 
 
 def load_scope(stats, now):
+    today = now.astimezone(ZoneInfo("Europe/Warsaw")).date()
     monitors = radar.fetch_all_rows("monitors", {
-        "status":"eq.active", "profiles.status":"eq.active", "select":"*,profiles!inner(status)", "order":"id.asc"})
+        "status":"eq.active", "profiles.status":"eq.active", "select":"*,profiles!inner(status)",
+        "or":"(expires_at.is.null,expires_at.gte."+today.isoformat()+")","order":"id.asc"})
     owners = defaultdict(list)
     rows = []
     for m in monitors:
         try:
-            upcoming = radar.monitor_combinations(m, now.astimezone(ZoneInfo("Europe/Warsaw")).date())
+            upcoming = radar.monitor_combinations(m, today)
         except (KeyError, ValueError, TypeError):
             stats["invalid"] += 1
             continue
@@ -71,9 +74,11 @@ def publish(monitors, provider, signals, checked, stats):
         items = sorted(items, key=lambda x:x.get("price", 0))[:40]
         payload.append(dict(monitor_id=m["id"],generation=m["queue_generation"],provider=provider,
                             checked_at=datetime.now(timezone.utc).isoformat(),items=items))
-        stats["signals"] += len(items)
     if payload:
         radar.api("POST","radar_signals", body=payload, params={"on_conflict":"monitor_id,provider"})
+        count = sum(len(row["items"]) for row in payload)
+        stats["signals"] += count
+        stats[provider+"_signals"] = count
 
 
 def run_news(monitors, rows, owners, stats, previous, paused):
@@ -153,17 +158,54 @@ def verify(k, owners, secret, stats):
             stats["verified"] += count
 
 
-def run_serp(monitors, owners, groups, stats, slot, candidates, paused):
+def group_tag(k):
+    return hashlib.sha256("|".join(k).encode()).hexdigest()[:16]
+
+
+def choose_calendar(groups, owners, candidates, ranking, slot, previous):
+    # One exploratory turn per four slots. Advance its own cursor instead of
+    # stepping by four, which would skip groups when the count is even.
+    if slot % 4 == 1:
+        return rotated(groups, slot//4, 1)[0], "rotation"
+    failed = {tuple(k) for row in ranking.values() for k in row.get("failed_keys", [])}
+    def rank(g):
+        keys = groups[g]
+        wait = max((ranking.get(m["id"],{}).get("wait_hours",0) for k in keys for m in owners[k]),default=0)
+        recovery = slot % 4 == 3 and bool(failed.intersection(keys))
+        return (group_tag(g) == previous.get("calendar_tag"), not recovery,
+                not any(k in candidates for k in keys), not bool(failed.intersection(keys)),
+                -wait if wait>=24 else 0)
+    group = min(rotated(groups,slot,len(groups)),key=rank)
+    _, _, no_price, no_error, wait = rank(group)
+    mode = "signal" if not no_price else "recovery" if not no_error else "waiting" if wait else "rotation"
+    return group, mode
+
+
+def best_lead(candidates, owners, previous):
+    return min(candidates, key=lambda k: (group_tag(k)==previous.get("lead_tag"),
+               candidates[k]/max(m["filters"]["budget_pln"] for m in owners[k]), k))
+
+
+def run_serp(monitors, owners, groups, stats, slot, candidates, paused, ranking=None, previous=None):
     secret = os.environ.get("SERPAPI_KEY","").strip()
     if not secret or not groups or paused:
         stats["serpapi"] = "missing" if not secret else "paused" if paused else "idle"
         return
     signals, checked = defaultdict(list), set()
     stats["serpapi"] = "ok"
+    previous = previous or {}
     try:
+        # A dated price can go straight to full verification. Leave two
+        # calendar turns for discovery and recovery even with many hints.
+        if candidates and slot % 4 in (0,2):
+            k = best_lead(candidates, owners, previous)
+            stats.update(strategy="direct", lead_tag=group_tag(k))
+            verify(k, owners[k], secret, stats)
+            return
         # Calendar operates on one route and cabin. For returns fix only the
         # outbound date, never the stay length. Do not mix in adjacent dates.
-        group = rotated(groups, slot, 1)[0]
+        group, mode = choose_calendar(groups,owners,candidates,ranking or {},slot,previous)
+        stats.update(strategy=mode, calendar_tag=group_tag(group))
         keys = groups[group]
         stops = [0 if m["filters"].get("direct_only") else m["filters"].get("max_stops")
                  for k in keys for m in owners[k]]
@@ -178,7 +220,8 @@ def run_serp(monitors, owners, groups, stats, slot, candidates, paused):
                     candidates[k] = min(price, candidates.get(k, price))
         publish(monitors, "calendar", signals, checked, stats)
         if candidates:
-            k = min(candidates, key=lambda x:candidates[x]/max(m["filters"]["budget_pln"] for m in owners[x]))
+            k = best_lead(candidates, owners, previous)
+            stats["lead_tag"] = group_tag(k)
             verify(k, owners[k], secret, stats)
     except providers.QuotaStop as e:
         stats["serpapi"] = str(e)
@@ -201,7 +244,7 @@ def current_leads(slot, owners):
     return candidates
 
 
-def activate_missing(now):
+def activate_missing(now, review=False):
     # Do not replay completed work or reset the pilot's counters.
     slot = int(now.timestamp()) // 21600
     params = {"slot":"eq."+str(slot)}
@@ -214,30 +257,55 @@ def activate_missing(now):
                if stats.get(name) == "missing" and os.environ.get(key,"").strip()}
     # At most one recovery of a failed calendar, never after verification.
     retry = (stats.get("serpapi") == "error" and not stats.get("calendar_retry")
+             and stats.get("strategy") != "direct"
              and stats.get("requests") == 1 and not stats.get("calendars")
-             and os.environ.get("SERPAPI_KEY","").strip())
+             and bool(os.environ.get("SERPAPI_KEY","").strip()))
     if retry:
         pending.add("serpapi")
+    if review and "reconciled" not in stats:
+        pending.add("review")
     if not pending:
         return None
     reserved = dict(stats)
     if retry:
         reserved["calendar_retry"] = True
     for name in pending:
+        if name == "review":
+            params["stats->>reconciled"] = "is.null"
+            continue
         params["stats->>"+name] = "eq."+stats[name]
         reserved[name] = "running"
     if radar.api("PATCH","radar_batches",params=params,body={"stats":reserved}):
         return slot, reserved, pending
 
 
-def run():
+def review_matches(monitors, stats):
+    """Local fare reconciliation only: no Google/API lookup, including while paused."""
+    prefs, sent, errors = {}, 0, 0
+    for monitor in monitors:
+        try:
+            ids = radar.reconcile_existing_monitor_matches(monitor)
+            if not ids:
+                continue
+            uid = monitor["user_id"]
+            if uid not in prefs:
+                prefs[uid] = radar.fetch_preferences(uid)
+            sent += radar.enqueue_reconciled_alerts(monitor, ids, prefs[uid])
+        except Exception as exc:
+            errors += 1
+            print("Kontrola dopasowań:", type(exc).__name__)
+    stats["reconciled"] = stats.get("reconciled",0) + sent
+    stats["reconcile_errors"] = errors
+
+
+def run(review=False):
     slot = radar.api("POST","rpc/start_radar_batch",body={})
     now = datetime.now(timezone.utc)
     if type(slot) is int:
         pending = {"aviasales","serpapi","rss"}
         stats = dict(feeds=0, signals=0, verified=0, calendars=0, dates=0, requests=0, invalid=0, avia_calls=0)
     else:
-        activation = activate_missing(now)
+        activation = activate_missing(now, review)
         if not activation:
             print("Źródła dodatkowe: sprawdzono już w tym oknie.")
             return
@@ -255,11 +323,12 @@ def run():
     except Exception:
         paused = True
     stats["google_paused"] = paused
+    ranking = radar.priority_context() if "serpapi" in pending and not paused else {}
     candidates = {}
     for provider, fn, args in (
         ("rss",run_news,(monitors,rows,owners,stats,previous,paused)),
         ("aviasales",run_avia,(monitors,owners,avia,stats,slot,candidates)),
-        ("serpapi",run_serp,(monitors,owners,calendars,stats,slot,candidates,paused))):
+        ("serpapi",run_serp,(monitors,owners,calendars,stats,slot,candidates,paused,ranking,previous))):
         if provider not in pending:
             continue
         try:
@@ -270,15 +339,37 @@ def run():
             # URLs in HTTP exceptions may contain API keys. Never output them.
             stats[provider] = "error"
             print(provider, type(exc).__name__)
+    if review:
+        review_matches(monitors, stats)
+        if pending == {"review"}:
+            # The first pilot slot predated per-provider counters. Attribute
+            # saved hints only if they still account for the full batch.
+            since = datetime.fromtimestamp(slot * 21600, timezone.utc)
+            try:
+                saved = radar.api("GET","radar_signals",params={"select":"provider,items",
+                    "checked_at":"gte."+since.isoformat()})
+                if sum(len(r["items"]) for r in saved) == stats["signals"]:
+                    for provider in ("aviasales","rss","calendar"):
+                        stats[provider+"_signals"] = sum(len(r["items"]) for r in saved if r["provider"] == provider)
+            except Exception as exc:
+                print("Podział wskazówek niedostępny:",type(exc).__name__)
+        secret = os.environ.get("SERPAPI_KEY","").strip()
+        if secret and not paused:
+            try:
+                providers.account_snapshot(secret,stats)
+            except providers.QuotaStop as exc:
+                stats["serpapi"] = str(exc)
+            except Exception as exc:
+                print("Stan konta niedostępny:",type(exc).__name__)
     try:
         fresh = radar.api("GET","charter_catalog",params={"select":"id","checked_at":"gt."+(now-timedelta(hours=12)).isoformat()})
         stats["rainbow"] = "fresh" if fresh else "stale"
     except Exception:
         stats["rainbow"] = "unknown"
     radar.api("PATCH","radar_batches",params={"slot":"eq."+str(slot)},body={"stats":stats})
-    print("Radar:", {k:v for k,v in stats.items() if k != "rss_retry"})
+    print("Radar:", {k:v for k,v in stats.items() if k not in {"rss_retry","account","lead_tag","calendar_tag"}})
     print("Test 168 h:", radar.api("GET","radar_pilot",params={"select":"started_at","id":"eq.1"}))
 
 
 if __name__ == "__main__":
-    run()
+    run(review=True)
