@@ -104,12 +104,22 @@ def search(secret, stats, params):
     args = dict(params, currency="PLN", hl="en", gl="pl", adults=1)
     data = get_json("https://serpapi.com/search.json", dict(args, api_key=secret))
     actual = data.get("search_parameters", {})
-    if data.get("error") or data.get("search_metadata", {}).get("status") != "Success":
+    if data.get("search_metadata", {}).get("status") != "Success":
         raise ValueError("provider error")
     for field in ("engine", "departure_id", "arrival_id", "currency", "type", "travel_class",
                   "outbound_date", "return_date", "departure_token"):
         if field in args and str(actual.get(field)) != str(args[field]):
             raise ValueError("search mismatch")
+    # SerpApi also uses "error" for successful searches without prices.
+    # Only accept a known empty response with matching search parameters.
+    if data.get("error"):
+        service = {"google_flights_calendar":"Google Flights Calendar",
+                   "google_flights":"Google Flights"}.get(args["engine"])
+        if (service and data["error"] == service + " hasn't returned any results for this query."
+                and not any(data.get(k) for k in ("prices","best_flights","other_flights"))):
+            stats["empty_results"] = stats.get("empty_results", 0) + 1
+            return {"prices": []} if args["engine"] == "google_flights_calendar" else {}
+        raise ValueError("provider error")
     return data
 
 

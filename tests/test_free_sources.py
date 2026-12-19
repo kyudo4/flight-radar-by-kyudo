@@ -105,6 +105,49 @@ class FreeRadarTests(unittest.TestCase):
                     providers.search("k",{"requests":0},{})
                 request.assert_called_once()
 
+    def test_explicit_empty_calendar_can_still_verify_cached_leads(self):
+        account=dict(plan_id="free",account_status="Active",plan_monthly_price=0,
+                     extra_credits=0,plan_searches_left=200,searches_per_month=250)
+        params=dict(providers.query(KEY,"google_flights_calendar"),currency="PLN")
+        empty=dict(search_metadata={"status":"Success"},search_parameters=params,
+                   error="Google Flights Calendar hasn't returned any results for this query.")
+        stats=dict(calendars=0,dates=0,requests=0)
+        owners={KEY:[trip()]}
+        with patch.dict(free_scan.os.environ,{"SERPAPI_KEY":"test"}), \
+             patch.object(radar,"api",return_value=True),patch.object(free_scan,"publish"), \
+             patch.object(providers,"get_json",side_effect=[account,empty]), \
+             patch.object(free_scan,"verify") as verify:
+            free_scan.run_serp([trip()],owners,{"group":{KEY}},stats,1,{KEY:1450},False)
+            verify.assert_called_once_with(KEY,owners[KEY],"test",stats)
+            self.assertEqual((stats["empty_results"],stats["calendars"],stats["dates"]),(1,1,0))
+        for bad in [dict(error="invalid plan"),dict(search_metadata={"status":"Error"}),
+                    dict(search_parameters=dict(params,currency="USD")),dict(prices=[{"price":10}])]:
+            with patch.object(radar,"api",return_value=True), \
+                 patch.object(providers,"get_json",side_effect=[account,dict(empty,**bad)]):
+                with self.assertRaises(ValueError):
+                    providers.calendar_prices("k",stats,{KEY},1)
+
+    def test_activation_rechecks_owner_and_generation_before_using_hints(self):
+        row = dict(monitor_id="m",generation=3,items=[free_scan.lead(KEY,1450)])
+        with patch.object(radar,"api",return_value=[row]):
+            self.assertEqual(free_scan.current_leads(1,{KEY:[trip()]}),{KEY:1450})
+            for m in [trip("other"),trip(budget_pln=1000),dict(trip(),queue_generation=4)]:
+                self.assertEqual(free_scan.current_leads(1,{KEY:[m]}),{})
+
+    def test_one_calendar_recovery_only(self):
+        stats = dict(serpapi="error",requests=1,calendars=0,aviasales="ok")
+        now = free_scan.datetime.now(free_scan.timezone.utc)
+        with patch.dict(free_scan.os.environ,{"SERPAPI_KEY":"test"}), \
+             patch.object(radar,"api",side_effect=[[{"stats":stats}], [True]]):
+            slot, new, pending = free_scan.activate_missing(now)
+            self.assertEqual(pending,{"serpapi"})
+            self.assertTrue(new["calendar_retry"])
+            self.assertEqual(new["requests"],1)
+        for change in [dict(calendar_retry=True),dict(calendars=1),dict(requests=2),dict(serpapi="limit")]:
+            with patch.object(radar,"api",return_value=[{"stats":dict(stats,**change)}]) as db:
+                self.assertIsNone(free_scan.activate_missing(now))
+                db.assert_called_once()
+
     def test_wrong_currency(self):
         account=dict(plan_id="free",account_status="Active",plan_monthly_price=0,
                      extra_credits=0,plan_searches_left=200,searches_per_month=250)

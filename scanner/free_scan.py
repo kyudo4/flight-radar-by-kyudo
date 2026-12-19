@@ -184,9 +184,25 @@ def run_serp(monitors, owners, groups, stats, slot, candidates, paused):
         stats["serpapi"] = str(e)
 
 
+def current_leads(slot, owners):
+    """Re-use this slot's cached leads when SerpApi is activated separately."""
+    since = datetime.fromtimestamp(slot * 21600, timezone.utc)
+    rows = radar.api("GET","radar_signals",params={"provider":"eq.aviasales",
+        "select":"monitor_id,generation,items","checked_at":"gte."+since.isoformat()})
+    candidates = {}
+    for row in rows:
+        for item in row["items"]:
+            k = item["origin"],item["destination"],item["day"],item.get("back") or "",item["cabin"]
+            price = item.get("price")
+            if providers.positive(price) and any(m["id"] == row["monitor_id"] and
+                    m["queue_generation"] == row["generation"] and price <= m["filters"]["budget_pln"]
+                    for m in owners.get(k, [])):
+                candidates[k] = min(price, candidates.get(k, price))
+    return candidates
+
+
 def activate_missing(now):
-    # Reserve only newly configured providers in the current 6h UTC slot.
-    # A second launch cannot repeat the calendar or reset the pilot's counters.
+    # Do not replay completed work or reset the pilot's counters.
     slot = int(now.timestamp()) // 21600
     params = {"slot":"eq."+str(slot)}
     rows = radar.api("GET","radar_batches",params={**params, "select":"stats"})
@@ -196,11 +212,19 @@ def activate_missing(now):
     keys = {"aviasales":"TRAVELPAYOUTS_TOKEN","serpapi":"SERPAPI_KEY"}
     pending = {name for name, key in keys.items()
                if stats.get(name) == "missing" and os.environ.get(key,"").strip()}
+    # At most one recovery of a failed calendar, never after verification.
+    retry = (stats.get("serpapi") == "error" and not stats.get("calendar_retry")
+             and stats.get("requests") == 1 and not stats.get("calendars")
+             and os.environ.get("SERPAPI_KEY","").strip())
+    if retry:
+        pending.add("serpapi")
     if not pending:
         return None
     reserved = dict(stats)
+    if retry:
+        reserved["calendar_retry"] = True
     for name in pending:
-        params["stats->>"+name] = "eq.missing"
+        params["stats->>"+name] = "eq."+stats[name]
         reserved[name] = "running"
     if radar.api("PATCH","radar_batches",params=params,body={"stats":reserved}):
         return slot, reserved, pending
@@ -239,6 +263,8 @@ def run():
         if provider not in pending:
             continue
         try:
+            if provider == "serpapi" and "aviasales" not in pending and not paused:
+                candidates.update(current_leads(slot, owners))
             fn(*args)
         except Exception as exc:
             # URLs in HTTP exceptions may contain API keys. Never output them.
