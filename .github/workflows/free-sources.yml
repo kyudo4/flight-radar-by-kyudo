@@ -1,5 +1,8 @@
 name: Free radar sources
 on:
+  push:
+    branches: [main]
+    paths: [scanner/free_scan.py, scanner/free_providers.py, .github/workflows/free-sources.yml]
   schedule:
     - cron: "52 0,6,12,18 * * *"
   workflow_dispatch:

@@ -3,6 +3,7 @@ import os
 import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
@@ -109,6 +110,7 @@ def run_avia(monitors, owners, groups, stats, slot, candidates):
         try:
             records = providers.aviasales(token, group, groups[group])
             stats["avia_calls"] += 1
+            stats["avia_prices"] = stats.get("avia_prices", 0) + len(records)
             for k in groups[group]:
                 checked.update(m["id"] for m in owners[k])
             for k, price, row in records:
@@ -118,8 +120,9 @@ def run_avia(monitors, owners, groups, stats, slot, candidates):
                         candidates[k] = min(candidates.get(k, price), price)
                         signals[m["id"]].append(lead(k,price))
             time.sleep(1)
-        except Exception:
+        except Exception as exc:
             stats["aviasales"] = "partial" if stats["avia_calls"] else "error"
+            print("Aviasales:", type(exc).__name__, exc.code if isinstance(exc, HTTPError) else "")
             break
     publish(monitors, "aviasales", signals, checked, stats)
 
@@ -181,17 +184,47 @@ def run_serp(monitors, owners, groups, stats, slot, candidates, paused):
         stats["serpapi"] = str(e)
 
 
+def activate_missing(now):
+    # Reserve only newly configured providers in the current 6h UTC slot.
+    # A second launch cannot repeat the calendar or reset the pilot's counters.
+    slot = int(now.timestamp()) // 21600
+    params = {"slot":"eq."+str(slot)}
+    rows = radar.api("GET","radar_batches",params={**params, "select":"stats"})
+    stats = rows[0]["stats"] if rows else None
+    if not stats:
+        return None
+    keys = {"aviasales":"TRAVELPAYOUTS_TOKEN","serpapi":"SERPAPI_KEY"}
+    pending = {name for name, key in keys.items()
+               if stats.get(name) == "missing" and os.environ.get(key,"").strip()}
+    if not pending:
+        return None
+    reserved = dict(stats)
+    for name in pending:
+        params["stats->>"+name] = "eq.missing"
+        reserved[name] = "running"
+    if radar.api("PATCH","radar_batches",params=params,body={"stats":reserved}):
+        return slot, reserved, pending
+
+
 def run():
     slot = radar.api("POST","rpc/start_radar_batch",body={})
-    if type(slot) is not int:
-        print("Źródła dodatkowe: sprawdzono już w tym oknie.")
-        return
-    stats = dict(feeds=0, signals=0, verified=0, calendars=0, dates=0, requests=0, invalid=0, avia_calls=0)
     now = datetime.now(timezone.utc)
-    monitors, owners, rows = load_scope(stats, now)
+    if type(slot) is int:
+        pending = {"aviasales","serpapi","rss"}
+        stats = dict(feeds=0, signals=0, verified=0, calendars=0, dates=0, requests=0, invalid=0, avia_calls=0)
+    else:
+        activation = activate_missing(now)
+        if not activation:
+            print("Źródła dodatkowe: sprawdzono już w tym oknie.")
+            return
+        slot, stats, pending = activation
+        print("Aktywacja:", ", ".join(sorted(pending)))
+    scope = {"invalid":0}
+    monitors, owners, rows = load_scope(scope, now)
+    stats.update(scope)
     calendars, avia = providers.group_queries(rows)
     stats["calendar_groups"] = len(calendars)
-    prior = radar.api("GET", "radar_batches", params={"select":"stats","stats":"not.is.null","order":"slot.desc","limit":1})
+    prior = radar.api("GET", "radar_batches", params={"select":"stats","stats":"not.is.null","order":"slot.desc","limit":1}) if "rss" in pending else []
     previous = prior[0]["stats"] if prior else {}
     try:
         paused = radar.google_scan_paused()
@@ -203,6 +236,8 @@ def run():
         ("rss",run_news,(monitors,rows,owners,stats,previous,paused)),
         ("aviasales",run_avia,(monitors,owners,avia,stats,slot,candidates)),
         ("serpapi",run_serp,(monitors,owners,calendars,stats,slot,candidates,paused))):
+        if provider not in pending:
+            continue
         try:
             fn(*args)
         except Exception as exc:

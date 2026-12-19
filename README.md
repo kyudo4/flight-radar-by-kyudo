@@ -310,6 +310,8 @@ Raport w Panelu Admina oraz jedna wiadomość po zamknięciu okna przy najbliżs
 cyklicznym uruchomieniu Telegram delivery. Pomiar nie resetuje się przy kolejnych
 wdrożeniach. Skanowanie dodatkowe pozostaje aktywne. Limity w bazie obowiązują
 także przy ręcznym uruchomieniu. Podczas blokady pomijamy SerpApi i Google News.
+Po dodaniu sekretu można ponownie uruchomić `Free radar sources`. W bieżącym
+oknie 6 h zostaną uzupełnione tylko źródła, którym wcześniej brakowało klucza.
 
 Bez kluczy działają dotychczasowe źródła, dodatkowo osobny odczyt kanałów RSS
 i panel podpowiedzi. Opcjonalne sekrety GitHub Actions (nigdy w site/config.js):

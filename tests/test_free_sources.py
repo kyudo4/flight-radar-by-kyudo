@@ -34,6 +34,45 @@ def leg(a,b,day,minutes=700,price=1450):
 
 
 class FreeRadarTests(unittest.TestCase):
+    def test_enable_new_source_only_once_mid_batch(self):
+        baseline = dict(feeds=7, signals=2, verified=1, requests=2, invalid=0,
+                        avia_calls=0, aviasales="missing", serpapi="ok")
+        latest = [{"stats": baseline}]
+        def db(method, path, body=None, params=None):
+            if path == "rpc/start_radar_batch":
+                return None
+            if path in ("radar_pilot", "charter_catalog"):
+                return []
+            self.assertEqual(path, "radar_batches")
+            if method == "PATCH":
+                if body["stats"]["aviasales"] == "running":
+                    self.assertEqual(params["stats->>aviasales"], "eq.missing")
+                latest[0] = body
+            return latest
+        route = radar.monitor_combinations(monitor(),date(2027,1,1))[0]
+        with patch.dict(free_scan.os.environ,{"TRAVELPAYOUTS_TOKEN":"test","SERPAPI_KEY":"test"}), \
+             patch.object(radar,"api",side_effect=db),patch.object(radar,"google_scan_paused",return_value=False), \
+             patch.object(free_scan,"load_scope",return_value=([monitor()],{providers.key(route):[monitor()]},[route])), \
+             patch.object(free_scan,"run_news") as news,patch.object(free_scan,"run_serp") as serp, \
+             patch.object(free_scan,"publish"),patch.object(free_scan.time,"sleep"), \
+             patch.object(providers,"aviasales",return_value=[]) as avia:
+            free_scan.run()
+            free_scan.run()
+            avia.assert_called_once()
+            news.assert_not_called()
+            serp.assert_not_called()
+            stats = latest[0]["stats"]
+            self.assertEqual((stats["aviasales"],stats["avia_calls"]),("ok",1))
+            for key in ("signals","requests","verified","feeds"):
+                self.assertEqual(stats[key],baseline[key])
+
+    def test_lost_activation_claim_skips_new_source(self):
+        with patch.dict(free_scan.os.environ,{"TRAVELPAYOUTS_TOKEN":"test"}), \
+             patch.object(radar,"api",side_effect=[None,[{"stats":{"aviasales":"missing"}}],[]]), \
+             patch.object(free_scan,"load_scope") as scope:
+            free_scan.run()
+            scope.assert_not_called()
+
     def test_batch_size_and_shared_monitors(self):
         for m,count,total in [(monitor(),1,14),(trip(),14,196)]:
             rows=radar.monitor_combinations(m,date(2027,1,1))
