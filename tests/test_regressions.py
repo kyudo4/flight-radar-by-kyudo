@@ -84,6 +84,25 @@ class FlightRadarRegressionTests(unittest.TestCase):
         }}
         self.assertEqual(scanner.monitor_combinations(monitor, as_of_date=date(2026, 8, 1)), [])
 
+    def test_monitor_cap_keeps_full_date_windows_and_counts_only_valid_pairs(self):
+        f = {"origins":["WAW"], "destinations":["FDF"], "trip_type":"round_trip",
+             "from":"2027-03-01", "to":"2027-03-14", "return_from":"2027-04-01",
+             "return_to":"2027-04-14", "cabins":["ECONOMY"]}
+        for changes, count in [
+            ({}, 196),
+            ({"to":"2027-03-10", "return_to":"2027-04-10", "cabins":["FIRST","ECONOMY"]}, 200),
+            ({"to":"2027-03-07", "return_from":"2027-03-06", "return_to":"2027-03-15",
+              "cabins":["FIRST","ECONOMY","BUSINESS"]}, 201),
+            ({"origins":["WAW","KTW","ORY","CDG"], "cabins":["FIRST","ECONOMY","BUSINESS"]}, 2352),
+            ({"trip_type":"one_way", "origins":["WAW","KTW","ORY","CDG"],
+              "cabins":["FIRST","ECONOMY","BUSINESS"]}, 168),
+        ]:
+            with self.subTest(count=count):
+                monitor = {"id":"test", "filters":{**f, **changes}}
+                self.assertEqual(scanner.monitor_combination_count(monitor["filters"]), count)
+                items = scanner.monitor_combinations(monitor, as_of_date=date(2027, 2, 1))
+                self.assertEqual(len(items), count if count <= 200 else 0)
+
     def test_monitor_materializes_each_selected_cabin(self):
         monitor = {
             "id": "monitor-multi-cabin",
@@ -1637,7 +1656,7 @@ class FlightRadarRegressionTests(unittest.TestCase):
         self.assertIn("suggestions.onpointerdown = chooseSuggestion", app)
         self.assertIn("event.preventDefault();", app)
         self.assertIn("Zakres dat: maksymalnie 14 dni.", app)
-        self.assertIn('app.js?v=20261219-4', html)
+        self.assertIn('app.js?v=20261220-1', html)
 
     def test_personal_radar_queries_are_explicitly_scoped_to_current_user(self):
         app = (ROOT / "site" / "app.js").read_text()
@@ -2022,11 +2041,13 @@ class FlightRadarRegressionTests(unittest.TestCase):
         app = (ROOT / "site" / "app.js").read_text()
         scanner_source = (ROOT / "scanner" / "friends_scanner.py").read_text()
         schema = (ROOT / "supabase" / "schema.sql").read_text()
-        migration = (ROOT / "supabase" / "migrations" / "20260802000200_round_trip_and_adaptive_scan.sql").read_text()
-        self.assertIn("MAX_MONITOR_COMBINATIONS = 5000", scanner_source)
-        self.assertIn("MAX_MONITOR_COMBINATIONS = 5000", app)
-        self.assertIn("maksymalnie 5000", schema)
-        self.assertIn("maksymalnie 5000", migration)
+        migration = (ROOT / "supabase" / "migrations" / "20261220000100_monitor_combination_limit.sql").read_text()
+        self.assertIn("MAX_MONITOR_COMBINATIONS = 200", scanner_source)
+        self.assertIn("MAX_MONITOR_COMBINATIONS = 200", app)
+        for sql in (schema, migration):
+            self.assertIn("combination_count > 200", sql)
+            self.assertIn("desired_count > 200", sql)
+            self.assertIn("validate_monitor_resume", sql)
         self.assertIn("return_to_date <= from_date", schema)
         self.assertIn("return_to_date <= from_date", migration)
         self.assertIn("valid_round_trip_pair_count", schema)
@@ -2034,7 +2055,7 @@ class FlightRadarRegressionTests(unittest.TestCase):
 
     def test_frontend_bumps_script_cache_after_markup_change(self):
         html = (ROOT / "site" / "index.html").read_text()
-        self.assertIn('app.js?v=20261219-4', html)
+        self.assertIn('app.js?v=20261220-1', html)
         self.assertIn('styles.css?v=20261219-3', html)
 
     def test_frontend_uses_bounded_owner_scoped_history_rpc(self):

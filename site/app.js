@@ -18,7 +18,7 @@
   let editingMonitorId = null, airportDataReady = false, offerOffset = 0, offersHaveMore = false, offersLoading = false, offerReloadTimer = null;
   const airportSelections = { origins: [], destinations: [] };
   const OFFER_PAGE_SIZE = 40;
-  const MAX_MONITOR_COMBINATIONS = 5000;
+  const MAX_MONITOR_COMBINATIONS = 200;
   const MAX_MONITOR_DATE_WINDOW_DAYS = 14;
 
   const AIRPORT_OVERRIDES = { GDN: "Gdańsk", WAW: "Warszawa", POZ: "Poznań", OSL: "Oslo", ARN: "Sztokholm", CPH: "Kopenhaga", VIE: "Wiedeń", BUD: "Budapeszt", MXP: "Mediolan", IST: "Stambuł", BKK: "Bangkok", SIN: "Singapur", KUL: "Kuala Lumpur", HKG: "Hongkong", HAN: "Hanoi", SGN: "Ho Chi Minh", HND: "Tokio", NRT: "Tokio", ICN: "Seul", MNL: "Manila", MXA: "Manila, Arkansas" };
@@ -574,8 +574,9 @@
     const cabins = monitorCabins(f);
     const cabinLabel = cabins.map(cabin => CABINS[cabin] || cabin).join(", ");
     const route = `${(f.origins || []).map(airportLabel).join(", ")} → ${(f.destinations || []).map(airportLabel).join(", ")}`;
+    const tooLarge = monitorCombinationCount(f) > MAX_MONITOR_COMBINATIONS;
     const nextScan = m.status === "active" ? (!m.next_scan_at || Date.parse(m.next_scan_at) <= Date.now() ? "Czeka na skan" :
-      `Następne sprawdzenie od: ${dateTimeFmt(m.next_scan_at)}`) : "Skan wstrzymany";
+      `Następne sprawdzenie od: ${dateTimeFmt(m.next_scan_at)}`) : tooLarge ? `Przekroczono limit ${MAX_MONITOR_COMBINATIONS} kombinacji. Zawęź filtry, zapisz i kliknij „Wznów”.` : "Skan wstrzymany";
     const progress = monitorProgress[m.id];
     const airlineRules = [(f.preferred_airlines || []).length ? `Preferowane: ${(f.preferred_airlines || []).join(", ")}` : "", (f.excluded_airlines || []).length ? `Wykluczone: ${(f.excluded_airlines || []).join(", ")}` : ""].filter(Boolean).join(" · ");
     const durationLabel = f.max_duration_h ? `maks. ${esc(f.max_duration_h)}h` : "bez limitu czasu";
@@ -589,7 +590,7 @@
       ${info?.cheapest ? "<strong>od "+money(info.cheapest)+"</strong>" : ""}</div>
       ${percent!=null ? `<div><span>Pokrycie w 24 h</span><b>${percent}%</b></div><progress aria-label="Pokrycie w 24 godziny" max="100" value="${percent}"></progress>`:""}
       ${observationSummary(progress)}${coverageNote(progress)}${nearMiss(info)}</div>` : "";
-    return `<article class="monitor-card"><div class="monitor-card-head"><div><h3>${esc(m.name)}</h3><div class="monitor-route">${esc(route)}</div></div><span class="monitor-status ${m.status === "active" ? "status-active" : "status-suspended"}">${m.status === "active" ? "Aktywny" : "Wstrzymany"}</span></div><div class="monitor-info"><div class="monitor-info-row"><span>Klasa</span><strong>${esc(cabinLabel || "—")}</strong></div><div class="monitor-info-row"><span>Daty</span><strong>${esc(dateLabel)}</strong></div><div class="monitor-info-row"><span>Budżet</span><strong>Do ${esc(f.budget_pln ?? "—")} PLN</strong></div><div class="monitor-info-row"><span>Lot</span><strong>${durationLabel} · maks. ${esc(f.max_stops ?? "—")} przesiad.</strong></div><div class="monitor-info-row"><span>Telegram</span><strong>Wszystkie oferty spełniające filtry</strong></div>${airlineRules ? `<div class="monitor-info-row monitor-info-wide"><span>Linie</span><strong>${esc(airlineRules)}</strong></div>` : ""}<div class="monitor-info-row monitor-info-wide"><span>Status skanu</span><strong>${esc(nextScan)}${m.last_scanned_at?" · Ostatnio: "+esc(dateTimeFmt(m.last_scanned_at)):""}</strong></div></div>${meter}${m.status==="active"?routePanel(m):""}${m.status==="active"?scanBreakdown(progress):""}<div class="card-actions">${m.status==="active"?`<button class="open-results" data-open-monitor="${m.id}">Zobacz oferty</button>`:""}${clone}<button data-action="edit" data-id="${m.id}">Edytuj</button><button data-action="pause" data-id="${m.id}" data-status="${m.status}">${m.status === "active" ? "Wstrzymaj" : "Wznów"}</button><button data-action="delete" data-id="${m.id}">Usuń</button></div></article>`;
+    return `<article class="monitor-card"><div class="monitor-card-head"><div><h3>${esc(m.name)}</h3><div class="monitor-route">${esc(route)}</div></div><span class="monitor-status ${m.status === "active" ? "status-active" : "status-suspended"}">${m.status === "active" ? "Aktywny" : "Wstrzymany"}</span></div><div class="monitor-info"><div class="monitor-info-row"><span>Klasa</span><strong>${esc(cabinLabel || "—")}</strong></div><div class="monitor-info-row"><span>Daty</span><strong>${esc(dateLabel)}</strong></div><div class="monitor-info-row"><span>Budżet</span><strong>Do ${esc(f.budget_pln ?? "—")} PLN</strong></div><div class="monitor-info-row"><span>Lot</span><strong>${durationLabel} · maks. ${esc(f.max_stops ?? "—")} przesiad.</strong></div><div class="monitor-info-row"><span>Telegram</span><strong>Wszystkie oferty spełniające filtry</strong></div>${airlineRules ? `<div class="monitor-info-row monitor-info-wide"><span>Linie</span><strong>${esc(airlineRules)}</strong></div>` : ""}<div class="monitor-info-row monitor-info-wide"><span>Status skanu</span><strong>${esc(nextScan)}${m.last_scanned_at?" · Ostatnio: "+esc(dateTimeFmt(m.last_scanned_at)):""}</strong></div></div>${meter}${m.status==="active"?routePanel(m):""}${m.status==="active"?scanBreakdown(progress):""}<div class="card-actions">${m.status==="active"?`<button class="open-results" data-open-monitor="${m.id}">Zobacz oferty</button>`:""}${clone}<button data-action="edit" data-id="${m.id}">Edytuj</button><button data-action="pause" ${tooLarge && m.status !== "active" ? "disabled" : ""} data-id="${m.id}" data-status="${m.status}">${m.status === "active" ? "Wstrzymaj" : "Wznów"}</button><button data-action="delete" data-id="${m.id}">Usuń</button></div></article>`;
   }
 
   function updateRoundTripFields() {
@@ -627,25 +628,36 @@
     if (returnTo.value && returnTo.value > returnTo.max) returnTo.value = "";
   }
 
+  function monitorCombinationCount(f) {
+    const {from, to, return_from: returnFrom, return_to: returnTo, trip_type: trip} = f;
+    if (!from || !to || from > to) return 0;
+    const pairCount = trip === "round_trip"
+      ? validRoundTripPairCount(from, to, returnFrom, returnTo)
+      : Math.round((Date.parse(to) - Date.parse(from)) / 86400000) + 1;
+    return pairCount * (f.origins?.length || 0) * (f.destinations?.length || 0) * monitorCabins(f).length;
+  }
+
   function updateMonitorEstimate() {
-    const from = $("monitorFrom")?.value, to = $("monitorTo")?.value;
-    const trip = $("monitorTripType")?.value || "one_way";
-    const origins = airportSelections.origins.length;
-    const destinations = airportSelections.destinations.length;
-    const cabins = document.querySelectorAll("input[name='monitorCabin']:checked").length || 1;
-    const dateWindowHint = "Zakres dat: maksymalnie 14 dni.";
-    if (!from || !to || from > to || !origins || !destinations) { $("monitorQueryEstimate").textContent = dateWindowHint; return; }
-    const days = Math.round((new Date(`${to}T12:00:00`) - new Date(`${from}T12:00:00`)) / 86400000) + 1;
-    let pairs = days;
-    if (trip === "round_trip") {
-      const returnFrom = $("monitorReturnFrom")?.value, returnTo = $("monitorReturnTo")?.value;
-      if (!returnFrom || !returnTo || returnFrom > returnTo) { $("monitorQueryEstimate").textContent = `Wybierz zakres powrotu, aby zobaczyć skalę skanu. ${dateWindowHint}`; return; }
-      pairs = validRoundTripPairCount(from, to, returnFrom, returnTo);
+    const field = $("monitorQueryEstimate");
+    const round = $("monitorTripType").value === "round_trip";
+    const cabins = [...document.querySelectorAll("input[name='monitorCabin']:checked")].map(input => input.value);
+    const total = monitorCombinationCount({
+      ...airportSelections, cabins, trip_type: $("monitorTripType").value,
+      from: $("monitorFrom").value, to: $("monitorTo").value,
+      return_from: $("monitorReturnFrom").value, return_to: $("monitorReturnTo").value
+    });
+    const over = total > MAX_MONITOR_COMBINATIONS;
+    field.classList.toggle("scan-health-warning", over);
+    const hint = "Zakres dat: maksymalnie 14 dni.";
+    if (!total) {
+      field.textContent = `${hint} Limit: ${MAX_MONITOR_COMBINATIONS} kombinacji na monitor. ${!cabins.length ? "Wybierz klasę." : "Wybierz lotniska i daty."}`;
+      return;
     }
-    const total = pairs * origins * destinations * cabins;
-    $("monitorQueryEstimate").textContent = total > MAX_MONITOR_COMBINATIONS
-      ? `Za dużo kombinacji: ${total.toLocaleString("pl-PL")} (maksymalnie ${MAX_MONITOR_COMBINATIONS.toLocaleString("pl-PL")}). Zawęź lotniska, daty albo klasy.`
-      : `${trip === "round_trip" ? "Kombinacji wylot/powrót" : "Kombinacji do sprawdzenia"}: ${total.toLocaleString("pl-PL")}. Kolejka będzie rotowana między monitorami. ${dateWindowHint}`;
+    const label = round ? "Kombinacji wylot/powrót" : "Kombinacji do sprawdzenia";
+    const detail = over
+      ? "Przekroczono limit. Skróć zakres dat lub wybierz mniej lotnisk albo klas."
+      : `${hint} ${round ? "Liczą się tylko powroty po wylocie." : "Każda trasa, data i klasa to osobna kombinacja."}`;
+    field.textContent = `${label}: ${total.toLocaleString("pl-PL")} / ${MAX_MONITOR_COMBINATIONS}. ${detail}`;
   }
 
   function openMonitorDialog(monitor = null) {
@@ -683,11 +695,14 @@
     if (!from || !to || from > to || days > MAX_MONITOR_DATE_WINDOW_DAYS) { $("formMessage").textContent = "Zakres dat wylotu jest nieprawidłowy (maksymalnie 14 dni)."; return; }
     const returnDays = returnFrom && returnTo ? Math.round((new Date(`${returnTo}T12:00:00`) - new Date(`${returnFrom}T12:00:00`)) / 86400000) + 1 : 0;
     if (trip === "round_trip" && (!returnFrom || !returnTo || returnFrom > returnTo || returnDays > MAX_MONITOR_DATE_WINDOW_DAYS || returnTo <= from)) { $("formMessage").textContent = "Zakres powrotu jest nieprawidłowy (maksymalnie 14 dni i po wylocie)."; return; }
-    const pairCount = trip === "round_trip"
-      ? validRoundTripPairCount(from, to, returnFrom, returnTo)
-      : days;
-    const combinationUpperBound = pairCount * origins.length * destinations.length * cabins.length;
-    if (combinationUpperBound > MAX_MONITOR_COMBINATIONS) { $("formMessage").textContent = `Monitor może wygenerować do ${combinationUpperBound.toLocaleString("pl-PL")} kombinacji. Maksymalnie można zapisać ${MAX_MONITOR_COMBINATIONS.toLocaleString("pl-PL")}.`; return; }
+    if (monitorCombinationCount({origins, destinations, from, to, trip_type: trip,
+          return_from: returnFrom, return_to: returnTo, cabins}) > MAX_MONITOR_COMBINATIONS) {
+      $("formMessage").textContent = "";
+      updateMonitorEstimate();
+      $("monitorQueryEstimate").focus();
+      $("monitorQueryEstimate").scrollIntoView({block:"center"});
+      return;
+    }
     if (!cabins.length || cabins.length > 4 || !budgetRaw || !stopsRaw || !dropRaw || !Number.isFinite(budget) || budget <= 0 || (durationRaw && (!Number.isFinite(maxDuration) || maxDuration <= 0)) || !Number.isInteger(maxStops) || maxStops < 0 || maxStops > 9 || !Number.isFinite(telegramDrop) || telegramDrop < 1 || telegramDrop > 50) { $("formMessage").textContent = "Wybierz co najmniej jedną klasę i uzupełnij wymagane kryteria. Maksymalny czas możesz pozostawić pusty, aby nie ograniczać długości połączenia."; return; }
     const excludedAirlines = csv($("monitorExcludedAirlines").value);
     const preferredAirlines = csv($("monitorPreferredAirlines").value);

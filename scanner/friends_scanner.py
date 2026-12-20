@@ -28,7 +28,7 @@ INITIAL_FIRST = max(1, min(200, int(os.environ.get("MAX_FIRST_QUERIES", "150")))
 MAX_STANDARD = INITIAL_STANDARD
 MAX_FIRST = INITIAL_FIRST
 MAX_AIRPORTS_PER_SIDE = 5
-MAX_MONITOR_COMBINATIONS = 5000
+MAX_MONITOR_COMBINATIONS = 200
 MAX_MONITOR_DATE_WINDOW_DAYS = 14
 SCAN_INTERVAL_HOURS = 6
 FORCE_SCAN = os.environ.get("FORCE_SCAN", "false").lower() == "true"
@@ -1818,6 +1818,11 @@ def run_reserved_scan(remaining=None):
         expiry = monitor.get("expires_at") or ""
         if expiry and expiry < date.today().isoformat():
             api("PATCH", "monitors", body={"status": "expired"}, params={"id": "eq." + monitor["id"]})
+            continue
+        # A legacy monitor may still have thousands of stored rows while the
+        # migration is rolling out. Do not fetch them or sync an empty queue.
+        if monitor_combination_count(monitor.get("filters") or {}) > MAX_MONITOR_COMBINATIONS:
+            log("Pominięto monitor przekraczający limit %d kombinacji" % MAX_MONITOR_COMBINATIONS)
             continue
         active.append(monitor)
     sync_errors = []

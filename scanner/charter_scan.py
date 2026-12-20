@@ -313,7 +313,8 @@ def run(catalog_only=False):
     all_boards = {**catalog, **arrivals}
     active = [] if catalog_only else radar.fetch_all_rows("monitors", {"status": "eq.active", "profiles.status": "eq.active",
         "select": "id,filters,queue_generation,profiles!inner(status)", "order": "id.asc"})
-    active = [m for m in active if eligible(m["filters"])]
+    active = [m for m in active if eligible(m["filters"])
+              and radar.monitor_combination_count(m["filters"]) <= radar.MAX_MONITOR_COMBINATIONS]
     boards, issues = {}, []
     needed = {group for m in active for group in board_requests(m["filters"], all_boards)}
     ordered = sorted(catalog.values(), key=lambda r: (r["from_pln"],r["destination"]))

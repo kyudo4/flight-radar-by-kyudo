@@ -280,8 +280,8 @@ begin
     raise exception 'Pozycje kolejki muszą być tablicą JSON';
   end if;
   desired_count := jsonb_array_length(p_items);
-  if desired_count > 5000 then
-    raise exception 'Kolejka monitora przekracza limit 5000 kombinacji';
+  if desired_count > 200 then
+    raise exception 'Kolejka monitora przekracza limit 200 kombinacji';
   end if;
   select queue_generation into current_generation
   from public.monitors
@@ -789,8 +789,8 @@ begin
     combination_count := origin_count * destination_count * cabin_count
       * public.valid_round_trip_pair_count(from_date, to_date, return_from_date, return_to_date);
   end if;
-  if combination_count > 5000 then
-    raise exception 'Monitor ma zbyt wiele kombinacji do bezpiecznego skanowania (maksymalnie 5000)';
+  if combination_count > 200 then
+    raise exception 'Monitor ma % kombinacji (maksymalnie 200). Zawęź daty, lotniska lub klasy.', combination_count;
   end if;
   if budget <= 0 or budget > 1000000 or (duration is not null and duration <= 0) or stops < 0 or stops > 9 then
     raise exception 'Nieprawidłowy limit czasu lub przesiadek';
@@ -1156,6 +1156,12 @@ drop trigger if exists validate_monitor_filters on public.monitors;
 create trigger validate_monitor_filters
   before insert or update of name, filters, telegram_rules on public.monitors
   for each row execute procedure public.validate_monitor_filters();
+
+drop trigger if exists validate_monitor_resume on public.monitors;
+create trigger validate_monitor_resume
+  before update of status on public.monitors
+  for each row when (new.status = 'active' and old.status is distinct from new.status)
+  execute procedure public.validate_monitor_filters();
 
 create or replace function public.validate_monitor_date_windows()
 returns trigger language plpgsql set search_path = public as $$

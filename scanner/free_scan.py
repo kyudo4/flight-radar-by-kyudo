@@ -28,6 +28,7 @@ def load_scope(stats, now):
         "or":"(expires_at.is.null,expires_at.gte."+today.isoformat()+")","order":"id.asc"})
     owners = defaultdict(list)
     rows = []
+    monitors = [m for m in monitors if radar.monitor_combination_count(m.get("filters") or {}) <= radar.MAX_MONITOR_COMBINATIONS]
     for m in monitors:
         try:
             upcoming = radar.monitor_combinations(m, today)

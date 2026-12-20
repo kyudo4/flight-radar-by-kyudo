@@ -212,8 +212,11 @@ Wyniki i ustawienia nie są zapisywane w repozytorium.
 - log skanu pokazuje osobno liczbę zaplanowanych i faktycznie wykonanych zapytań
   oraz bieżący postęp. Testy z ustalonymi datami korzystają ze stałej daty
   odniesienia, żeby upływ czasu nie blokował skanera ani publikacji panelu.
-- jeden monitoring może wygenerować maksymalnie 5000 kombinacji. Panel pokazuje
-  wyliczenie przed zapisem, a baza i skaner stosują ten sam limit.
+- jeden monitor może mieć maksymalnie 200 kombinacji: liczba lotnisk wylotu
+  × liczba celów × liczba terminów × liczba klas. Dla podróży w obie strony
+  termin to para dat z powrotem po wylocie. Oba zakresy mają do 14 dni.
+  Stare monitory powyżej limitu są wstrzymane, również na zawieszonych
+  kontach. Aby wznowić, zawęź filtry, zapisz i kliknij „Wznów”.
 
 ## Zasady bezpieczeństwa
 

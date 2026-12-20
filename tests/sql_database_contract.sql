@@ -660,3 +660,51 @@ do $$ begin
     raise exception 'learned preference was lost with the monitor';
   end if;
 end $$;
+
+-- A suspended account may still own an active monitor. Upgrading must not
+-- erase its filters or let a subsequent status-only change bypass the cap.
+\ir ../supabase/migrations/20260803000300_valid_round_trip_pair_limit.sql
+\ir ../supabase/migrations/20260806000200_allow_round_trip_validator_trigger.sql
+insert into public.profiles(id,status) values ('b1000000-0000-0000-0000-000000000001','suspended');
+insert into public.monitors(id,user_id,filters) values (
+  'b2000000-0000-0000-0000-000000000001','b1000000-0000-0000-0000-000000000001',
+  '{"origins":["WAW","KTW","ORY","CDG"],"destinations":["FDF"],"trip_type":"round_trip",
+    "from":"2030-03-01","to":"2030-03-14","return_from":"2030-04-01","return_to":"2030-04-14",
+    "cabins":["ECONOMY","PREMIUM_ECONOMY","FIRST"],"budget_pln":4000}');
+\ir ../supabase/migrations/20261220000100_monitor_combination_limit.sql
+do $$
+declare
+  mid uuid := 'b2000000-0000-0000-0000-000000000001';
+  prefs jsonb;
+begin
+  select filters into strict prefs from public.monitors where id=mid and status='paused';
+  if jsonb_array_length(prefs->'origins') <> 4 then raise exception 'filters changed'; end if;
+  update public.profiles set status='active' where id='b1000000-0000-0000-0000-000000000001';
+  begin
+    update public.monitors set status='active' where id=mid;
+    raise exception 'oversized monitor resumed';
+  exception when raise_exception then
+    if sqlerrm not like 'Monitor ma 2352 kombinacji%' then raise; end if;
+  end;
+  -- 14 x 14 = 196, then 10 x 10 x 2 = 200.
+  prefs := prefs || '{"origins":["WAW"],"cabins":["ECONOMY"]}'::jsonb;
+  update public.monitors set filters=prefs where id=mid;
+  update public.monitors set status='active' where id=mid;
+  update public.monitors set filters=prefs ||
+    '{"to":"2030-03-10","return_to":"2030-04-10","cabins":["ECONOMY","FIRST"]}'::jsonb where id=mid;
+  -- 7 x 10 minus three invalid pairs, across three cabins = 201.
+  begin
+    update public.monitors set filters=prefs ||
+      '{"to":"2030-03-07","return_from":"2030-03-06","return_to":"2030-03-15",
+        "cabins":["ECONOMY","FIRST","BUSINESS"]}'::jsonb where id=mid;
+    raise exception 'oversized edit accepted';
+  exception when raise_exception then
+    if sqlerrm not like 'Monitor ma 201 kombinacji%' then raise; end if;
+  end;
+  begin
+    perform public.sync_monitor_scan_items(mid,(select jsonb_agg(i) from generate_series(1,201) i));
+    raise exception 'oversized queue accepted';
+  exception when raise_exception then
+    if sqlerrm not like 'Kolejka monitora przekracza limit 200%' then raise; end if;
+  end;
+end $$;
