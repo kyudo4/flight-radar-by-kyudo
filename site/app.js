@@ -188,6 +188,7 @@
     await loadAirportData();
     setupAirportPicker("origins"); setupAirportPicker("destinations");
     setupDatePickers();
+    setupEstimateHelp();
     if (!configReady || !window.supabase) { show("setupView"); return; }
     client = window.supabase.createClient(cfg.supabaseUrl, cfg.supabaseAnonKey);
     const { data, error } = await client.auth.getSession();
@@ -637,6 +638,42 @@
     return pairCount * (f.origins?.length || 0) * (f.destinations?.length || 0) * monitorCabins(f).length;
   }
 
+  function setupEstimateHelp() {
+    const dialog = $("monitorDialog"), help = $("estimateHelp");
+    const info = $("estimateInfo"), tip = $("estimateTip");
+    let pinned = false;
+    function showTip() {
+      tip.hidden = false;
+      info.setAttribute("aria-expanded", "true");
+      const bounds = dialog.getBoundingClientRect();
+      const anchor = info.getBoundingClientRect();
+      const below = bounds.bottom - anchor.bottom;
+      tip.classList.toggle("above", below < tip.offsetHeight && anchor.top - bounds.top > below);
+    }
+    function hideTip() {
+      pinned = false;
+      tip.hidden = true;
+      info.setAttribute("aria-expanded", "false");
+    }
+    help.onpointerenter = e => { if (e.pointerType === "mouse") showTip(); };
+    help.onpointerleave = () => { if (!pinned && !info.matches(":focus-visible")) hideTip(); };
+    info.onfocus = () => { if (info.matches(":focus-visible")) showTip(); };
+    info.onblur = hideTip;
+    info.onclick = () => {
+      if (pinned) return hideTip();
+      pinned = true;
+      showTip();
+    };
+    dialog.addEventListener("pointerdown", e => { if (!help.contains(e.target)) hideTip(); });
+    dialog.addEventListener("keydown", e => {
+      if (e.key === "Escape" && !tip.hidden) {
+        e.preventDefault();
+        hideTip();
+      }
+    });
+    dialog.addEventListener("close", hideTip);
+  }
+
   function updateMonitorEstimate() {
     const field = $("monitorQueryEstimate");
     const round = $("monitorTripType").value === "round_trip";
@@ -648,16 +685,17 @@
     });
     const over = total > MAX_MONITOR_COMBINATIONS;
     field.classList.toggle("scan-health-warning", over);
-    const hint = "Zakres dat: maksymalnie 14 dni.";
-    if (!total) {
-      field.textContent = `${hint} Limit: ${MAX_MONITOR_COMBINATIONS} kombinacji na monitor. ${!cabins.length ? "Wybierz klasę." : "Wybierz lotniska i daty."}`;
-      return;
-    }
     const label = round ? "Kombinacji wylot/powrót" : "Kombinacji do sprawdzenia";
-    const detail = over
+    $("estimateCount").textContent = `${label}: ${total.toLocaleString("pl-PL")} / ${MAX_MONITOR_COMBINATIONS}`;
+    const routes = airportSelections.origins.length * airportSelections.destinations.length;
+    $("estimateExample").textContent = total
+      ? `Trasy × ${round ? "pary dat" : "dni wylotu"} × klasy: ${routes} × ${total / (routes * cabins.length)} × ${cabins.length} = ${total}`
+      : round ? "Przykład: 1 trasa × 14 dat wylotu × 14 późniejszych dat powrotu × 1 klasa = 196."
+        : "Przykład: 2 trasy × 14 dni wylotu × 1 klasa = 28.";
+    const hint = "Zakres dat: maksymalnie 14 dni.";
+    $("estimateDetail").textContent = over
       ? "Przekroczono limit. Skróć zakres dat lub wybierz mniej lotnisk albo klas."
-      : `${hint} ${round ? "Liczą się tylko powroty po wylocie." : "Każda trasa, data i klasa to osobna kombinacja."}`;
-    field.textContent = `${label}: ${total.toLocaleString("pl-PL")} / ${MAX_MONITOR_COMBINATIONS}. ${detail}`;
+      : total ? hint : `${hint} ${!cabins.length ? "Wybierz klasę." : "Wybierz lotniska i daty."}`;
   }
 
   function openMonitorDialog(monitor = null) {

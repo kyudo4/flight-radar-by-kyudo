@@ -82,7 +82,7 @@ def run():
         except Exception:
             b = p.chromium.launch(headless=True)
         for width in (360, 412, 1280):
-            page = b.new_page(viewport={"width":width,"height":800})
+            page = b.new_page(viewport={"width":width,"height":800}, has_touch=width < 760)
             page.clock.set_fixed_time(datetime(2026,12,12,12,tzinfo=timezone.utc))
             errors=[]
             page.on("pageerror", lambda err: errors.append(str(err)))
@@ -121,6 +121,29 @@ def run():
             page.locator("input[name=monitorCabin][value=BUSINESS]").check()
             estimate = page.locator("#monitorQueryEstimate")
             expect(estimate).to_contain_text("sprawdzenia: 2 / 200")
+            info = page.get_by_role("button", name="Jak liczymy kombinacje?")
+            tip = page.locator("#estimateTip")
+            expect(tip).to_be_hidden()
+            if width < 760:
+                info.tap()
+            else:
+                info.hover()
+            expect(tip).to_be_visible()
+            expect(tip).to_contain_text("1 × 1 × 2 = 2")
+            expect(info).to_have_attribute("aria-expanded", "true")
+            assert tip.evaluate("el=>{const b=el.getBoundingClientRect(),d=el.closest('dialog').getBoundingClientRect();return b.left>=d.left && b.right<=d.right && b.top>=d.top && b.bottom<=d.bottom}")
+            if width < 760:
+                info.tap()
+            else:
+                page.mouse.move(0,0)
+            expect(tip).to_be_hidden()
+            page.locator("input[name=monitorCabin]").first.focus()
+            page.keyboard.press("Shift+Tab")
+            expect(info).to_be_focused()
+            expect(tip).to_be_visible()
+            page.keyboard.press("Escape")
+            expect(tip).to_be_hidden()
+            expect(page.locator("#monitorDialog")).to_be_visible()
             page.locator("#monitorTripType").select_option("round_trip")
             page.locator("#monitorTo").fill("2027-02-08")
             page.locator("#monitorReturnFrom").fill("2027-02-10")
@@ -136,6 +159,7 @@ def run():
             page.locator("#monitorReturnFrom").fill("2027-02-13")
             page.locator("#monitorReturnTo").fill("2027-02-26")
             expect(estimate).to_contain_text("196 / 200")
+            expect(tip).to_contain_text("1 × 196 × 1 = 196")
             expect(estimate).not_to_contain_text("Przekroczono limit")
             page.locator("#monitorOrigins").fill("Gdansk")
             expect(page.locator("#monitorOriginsSuggestions")).to_contain_text("GDN")
