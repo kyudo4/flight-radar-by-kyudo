@@ -402,12 +402,15 @@ create or replace function public.scan_queue_summary()
 returns jsonb
 language sql stable security definer set search_path = public as $$
   select jsonb_build_object(
-    'due_item_count', count(*) filter (where items.next_scan_at <= now())::integer,
+    'due_item_count', count(*) filter (where items.next_scan_at is null or items.next_scan_at <= now())::integer,
     'total_queue_count', count(*)::integer
   )
   from public.monitor_scan_items items
   join public.monitors monitors on monitors.id = items.monitor_id
-  where monitors.status = 'active';
+  join public.profiles owner on owner.id = monitors.user_id
+  where monitors.status = 'active' and owner.status = 'active'
+    and (monitors.expires_at is null or monitors.expires_at >= current_date)
+    and items.queue_generation = monitors.queue_generation;
 $$;
 
 revoke all on function public.scan_queue_summary() from public, anon, authenticated;
@@ -1954,7 +1957,7 @@ begin
         from public.monitor_scan_items q join public.monitors m on m.id=q.monitor_id
         join public.profiles p on p.id=m.user_id
         where m.status='active' and p.status='active' and q.queue_generation=m.queue_generation
-          and q.next_scan_at<=now() and (m.expires_at is null or m.expires_at>=current_date)
+          and (q.next_scan_at is null or q.next_scan_at<=now()) and (m.expires_at is null or m.expires_at>=current_date)
     ) due_keys),
     'completed_24h',(select coalesce(sum(greatest(0,due_count-deferred_count)),0)
         from public.scan_runs where finished_at>now()-interval '24 hours'
@@ -1970,7 +1973,7 @@ begin
     'rows',(select coalesce(jsonb_agg(to_jsonb(rowdata)),'[]') from (
       select m.user_id,m.id,m.name,m.created_at,
         (select count(*) from public.monitor_scan_items q where q.monitor_id=m.id
-          and q.queue_generation=m.queue_generation and q.next_scan_at<=now()) as due,
+          and q.queue_generation=m.queue_generation and (q.next_scan_at is null or q.next_scan_at<=now())) as due,
         (select count(*) from public.monitor_scan_items q where q.monitor_id=m.id
           and q.queue_generation=m.queue_generation and q.last_scanned_at is null) as unchecked,
         (select max(q.last_scanned_at) from public.monitor_scan_items q where q.monitor_id=m.id and q.queue_generation=m.queue_generation) as checked,
@@ -1985,6 +1988,7 @@ begin
         (select count(*) from public.telegram_outbox o where o.monitor_id=m.id and o.status='sent'
           and o.sent_at>now()-interval '24 hours') as sent
       from public.monitors m join public.profiles p on p.id=m.user_id where m.status='active' and p.status='active'
+        and (m.expires_at is null or m.expires_at>=current_date)
       order by m.user_id,m.name
     ) rowdata)
   );

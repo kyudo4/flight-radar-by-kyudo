@@ -189,6 +189,20 @@
     setupAirportPicker("origins"); setupAirportPicker("destinations");
     setupDatePickers();
     setupEstimateHelp();
+    const adminNav = document.querySelectorAll(".admin-nav button");
+    adminNav.forEach(button => button.onclick = () => {
+      adminNav.forEach(item => {
+        item.setAttribute("aria-pressed", String(item === button));
+        show(item.getAttribute("aria-controls"), item === button);
+      });
+    });
+    $("refreshAdmin").onclick = async () => {
+      $("refreshAdmin").disabled = true;
+      $("refreshAdmin").textContent = "Odświeżanie…";
+      try { await loadAdmin(); }
+      catch { alert("Nie udało się odświeżyć panelu. Spróbuj ponownie."); }
+      finally { $("refreshAdmin").disabled = false; $("refreshAdmin").textContent = "Odśwież"; }
+    };
     if (!configReady || !window.supabase) { show("setupView"); return; }
     client = window.supabase.createClient(cfg.supabaseUrl, cfg.supabaseAnonKey);
     const { data, error } = await client.auth.getSession();
@@ -207,7 +221,7 @@
         $("pilotReport").replaceChildren(); $("pairState").textContent="";
         healthUsers = []; scanHistoryRows = [];
         $("monitorDialog").close();
-        ["offerList","monitorList","userList","scanStatus","scanHistory","statusStrip","fareCalendar","adminHealth","offerMonitor","offerCount","deliverySummary"].forEach(id => $(id).replaceChildren());
+        ["offerList","monitorList","userList","scanStatus","scanHistory","statusStrip","fareCalendar","liveQueue","monitorHealth","scannerDetails","seatCount","inviteOutput","scanNowMessage","offerMonitor","offerCount","deliverySummary"].forEach(id => $(id).replaceChildren());
       }
       user = session?.user || null;
       loadApp().catch(err => message(err.message));
@@ -459,16 +473,16 @@
         <h3>Test źródeł · 7 dni · ${p.complete?"zakończony":"w toku"}</h3>
         <span>${dateTimeFmt(p.start)} – ${dateTimeFmt(p.end)}</span>
         <progress value="${Math.max(0,Math.min(1,(Date.now()-Date.parse(p.start))/604800000))}" max="1"></progress>
-        <span>Pomiary: ${+r.batches} · niedokończone: ${+r.incomplete} · alerty lotnicze: ${+r.alerts} · czarterowe: ${+r.charters}</span>
-        <span>Google: ${+r.google_ok} odczytów OK / ${+r.scans} skanów · ${+r.checked} kombinacji z powtórkami</span>
-        <span>Pomiary ze świeżym katalogiem Rainbow: ${+r.rainbow} · z działającym RSS: ${+r.rss_ok}</span>
-        <span>Wskazówki z powtórkami: ${+r.signals} · daty z kalendarza: ${+r.calendar_dates} · potwierdzenia SerpApi: ${+r.verified}</span>
+        <span>Pomiary: ${metric(r.batches)} · niedokończone: ${metric(r.incomplete)} · alerty lotnicze: ${metric(r.alerts)} · czarterowe: ${metric(r.charters)}</span>
+        <span>Google: ${metric(r.google_ok)} odczytów OK / ${metric(r.scans)} skanów · ${metric(r.checked)} kombinacji z powtórkami</span>
+        <span>Pomiary ze świeżym katalogiem Rainbow: ${metric(r.rainbow)} · z działającym RSS: ${metric(r.rss_ok)}</span>
+        <span>Wskazówki z powtórkami: ${metric(r.signals)} · daty z kalendarza: ${metric(r.calendar_dates)} · potwierdzenia SerpApi: ${metric(r.verified)}</span>
         <small>Ostatni pomiar źródeł dodatkowych: ${dateTimeFmt(last.at)}</small>
-        ${last.combinations!=null?`<span>${+last.monitors} monitorów · ${+last.combinations} kombinacji · ${+last.calendar_groups} grup w kalendarzu (plan, nie wykonane zapytania)</span>`:""}
+        ${last.combinations!=null?`<span>${metric(last.monitors)} monitorów · ${metric(last.combinations)} kombinacji · ${metric(last.calendar_groups)} grup w kalendarzu (plan, nie wykonane zapytania)</span>`:""}
         <span>SerpApi: ${label(last.serpapi)} · Aviasales: ${label(last.aviasales)}</span>
         ${last.match_errors || last.reconcile_errors ? `<span class="scan-health-warning">Ostatni pomiar · błędy zapisu dopasowań: ${Number(last.match_errors||0)} · błędy kontroli alertów: ${Number(last.reconcile_errors||0)}</span>` : ""}
         ${last.at && Date.now()-Date.parse(last.at)>8*3600000 ? '<span class="scan-health-warning">Od ponad 8 godzin nie ma nowego pomiaru źródeł dodatkowych.</span>' : ""}
-        <small>Próby wyszukiwania SerpApi w teście: ${+r.requests}.</small>
+        <small>Próby wyszukiwania SerpApi w teście: ${metric(r.requests)}.</small>
         ${sourceMetrics(metrics.data)}
         </section>`;
     } catch {
@@ -531,6 +545,10 @@
     return "https://www.google.com/travel/flights?"+new URLSearchParams({tfs,hl:"pl",gl:"PL",curr:"PLN"});
   }
 
+  function coveragePercent(recent,total) {
+    return (100*recent/total).toLocaleString("pl-PL",{maximumFractionDigits:2});
+  }
+
   function coverageNote(progress) {
     if (!progress?.total_count || progress.recent_count == null) return "";
     const total = Number(progress.total_count), recent = Number(progress.recent_count);
@@ -585,11 +603,11 @@
     const clone = `<button data-duplicate="${m.id}" ${occupied()>=2?'disabled title="Limit 2 monitorów"':""}>Duplikuj</button>`;
     if(m.status==="expired") return `<article class="monitor-card"><h3>${esc(m.name)}</h3><div>${esc(route)} · ${esc(dateLabel)}</div><div class="card-actions">${clone}<button data-action="delete" data-id="${m.id}">Usuń</button></div></article>`;
     const info = overview[m.id];
-    const percent = progress?.total_count && progress.recent_count!=null ? Math.floor(100*progress.recent_count/progress.total_count) : null;
+    const percent = progress?.total_count && progress.recent_count!=null ? coveragePercent(progress.recent_count, progress.total_count) : null;
     const meter = m.status==="active" ? `<div class="coverage">
       <div><strong>${info ? "Aktualne oferty: "+Number(info.offers) : "Pobieranie statystyk niedostępne"}</strong>
       ${info?.cheapest ? "<strong>od "+money(info.cheapest)+"</strong>" : ""}</div>
-      ${percent!=null ? `<div><span>Pokrycie w 24 h</span><b>${percent}%</b></div><progress aria-label="Pokrycie w 24 godziny" max="100" value="${percent}"></progress>`:""}
+      ${percent!=null ? `<div><span>Pokrycie w 24 h</span><b>${percent}%</b></div><progress aria-label="Pokrycie w 24 godziny" max="${Number(progress.total_count)}" value="${Number(progress.recent_count)}"></progress>`:""}
       ${observationSummary(progress)}${coverageNote(progress)}${nearMiss(info)}</div>` : "";
     return `<article class="monitor-card"><div class="monitor-card-head"><div><h3>${esc(m.name)}</h3><div class="monitor-route">${esc(route)}</div></div><span class="monitor-status ${m.status === "active" ? "status-active" : "status-suspended"}">${m.status === "active" ? "Aktywny" : "Wstrzymany"}</span></div><div class="monitor-info"><div class="monitor-info-row"><span>Klasa</span><strong>${esc(cabinLabel || "—")}</strong></div><div class="monitor-info-row"><span>Daty</span><strong>${esc(dateLabel)}</strong></div><div class="monitor-info-row"><span>Budżet</span><strong>Do ${esc(f.budget_pln ?? "—")} PLN</strong></div><div class="monitor-info-row"><span>Lot</span><strong>${durationLabel} · maks. ${esc(f.max_stops ?? "—")} przesiad.</strong></div><div class="monitor-info-row"><span>Telegram</span><strong>Wszystkie oferty spełniające filtry</strong></div>${airlineRules ? `<div class="monitor-info-row monitor-info-wide"><span>Linie</span><strong>${esc(airlineRules)}</strong></div>` : ""}<div class="monitor-info-row monitor-info-wide"><span>Status skanu</span><strong>${esc(nextScan)}${m.last_scanned_at?" · Ostatnio: "+esc(dateTimeFmt(m.last_scanned_at)):""}</strong></div></div>${meter}${m.status==="active"?routePanel(m):""}${m.status==="active"?scanBreakdown(progress):""}<div class="card-actions">${m.status==="active"?`<button class="open-results" data-open-monitor="${m.id}">Zobacz oferty</button>`:""}${clone}<button data-action="edit" data-id="${m.id}">Edytuj</button><button data-action="pause" ${tooLarge && m.status !== "active" ? "disabled" : ""} data-id="${m.id}" data-status="${m.status}">${m.status === "active" ? "Wstrzymaj" : "Wznów"}</button><button data-action="delete" data-id="${m.id}">Usuń</button></div></article>`;
   }
@@ -1118,21 +1136,36 @@
     healthBusy=true;
     try {
       await loadScanStatus();
-      const health=await client.rpc("radar_admin");
+      const [health,delivery] = await Promise.all([client.rpc("radar_admin"),client.rpc("admin_delivery_summary")]);
+      if (user?.id!==owner || profile?.role!=="admin") return;
+      renderDeliverySummary(delivery);
       loadPilot(owner);
-      if(user?.id===owner && profile?.role==="admin") renderAdminHealth(healthUsers,health.data,scanHistoryRows);
+      renderAdminHealth(healthUsers,health.data,scanHistoryRows);
     } finally { healthBusy=false; }
+  }
+  function renderDeliverySummary(delivery) {
+    if (!delivery.error && delivery.data) {
+      const summary = delivery.data;
+      $("deliverySummary").innerHTML = `<strong>Telegram</strong>${adminNumbers([
+        ["W kolejce",summary.pending],["Wysłane · 24 h",summary.sent_24h],["Nieudane",summary.failed]])}`;
+    } else {
+      $("deliverySummary").textContent = "Telegram: nie udało się pobrać stanu dostarczania.";
+    }
   }
   async function loadAdmin() {
     const { data, error } = await client.from("profiles").select("id,email,display_name,telegram_user_id,status,role,last_seen_at,created_at").order("created_at"); if (error) throw error;
-    const users = data || []; $("seatCount").textContent = `${users.filter(x => x.status === "active").length}/10 aktywnych`; $("userList").innerHTML = users.map(u => `<div class="user-row"><span><strong>${esc(u.display_name || u.email || "Telegram użytkownik")}</strong><br><small class="muted">Telegram ID: ${esc(u.telegram_user_id || "—")}</small></span><span class="status-${esc(u.status)}">${esc(u.status)}</span>${u.id === user.id ? "<span class='muted'>Ty</span>" : `<button class="secondary" data-user="${u.id}" data-status="${u.status}" data-action="toggle-user">${u.status === "active" ? "Zawieś" : "Aktywuj"}</button><button class="danger" data-user="${u.id}" data-action="delete-user">Usuń</button>`}</div>`).join("");
-    const delivery = await client.rpc("admin_delivery_summary");
-    if (!delivery.error && delivery.data) {
-      const summary = delivery.data;
-      $("deliverySummary").textContent = `Telegram: ${Number(summary.pending || 0)} oczekujących · ${Number(summary.sent_24h || 0)} wysłanych w 24 h · ${Number(summary.failed || 0)} trwale nieudanych`;
-    } else {
-      $("deliverySummary").textContent = "Telegram: kolejka dostarczania zostanie pokazana po wdrożeniu migracji.";
-    }
+    const users = data || [];
+    const labels = {active:"Aktywne", suspended:"Zawieszone", pending:"Oczekujące", deleted:"Usunięte"};
+    $("seatCount").textContent = `Aktywne konta: ${users.filter(x => x.status === "active").length} / 10`;
+    $("userList").innerHTML = users.map(u => `<div class="user-row">
+      <span><strong>${esc(u.display_name || u.email || "Telegram użytkownik")}</strong><br>
+      <small class="muted">Telegram ID: ${esc(u.telegram_user_id || "—")}</small></span>
+      <span class="status-${esc(u.status)}">${esc(labels[u.status] || "Nieznany")}</span>
+      <div class="user-controls">${u.id === user.id ? "<span class='muted'>Twoje konto</span>" :
+        `<button class="secondary" data-user="${u.id}" data-status="${u.status}" data-action="toggle-user">${u.status === "active" ? "Zawieś" : "Aktywuj"}</button>
+         <button class="danger" data-user="${u.id}" data-action="delete-user">Usuń</button>`}</div>
+    </div>`).join("");
+
     document.querySelectorAll("[data-action='toggle-user']").forEach(btn => btn.onclick = async () => { const next = btn.dataset.status === "active" ? "suspended" : "active"; const result = await client.rpc("set_profile_status", { target_id: btn.dataset.user, next_status: next }); if (result.error || result.data !== true) alert(result.error?.message || "Nie zmieniono statusu."); else await loadAdmin(); });
     document.querySelectorAll("[data-action='delete-user']").forEach(btn => btn.onclick = async () => { if (!confirm("Usunąć konto, jego monitory i alerty? Tego nie można cofnąć.")) return; const result = await client.rpc("admin_delete_profile", { target_id: btn.dataset.user }); if (result.error || result.data !== true) alert(result.error?.message || "Nie usunięto konta."); else await loadAdmin(); });
     $("inviteButton").onclick = createInvite;
@@ -1147,10 +1180,18 @@
     healthUsers=users;
     await refreshAdminHealth();
   }
+  const metric = value => value == null || !Number.isFinite(Number(value)) ? "—" : Number(value).toLocaleString("pl-PL");
+  const adminNumbers = entries => `<dl class="admin-numbers">${entries.map(([key,value]) =>
+    `<div><dt>${esc(key)}</dt><dd>${metric(value)}</dd></div>`).join("")}</dl>`;
   function renderAdminHealth(users, stats, scans) {
-    if (!stats?.rows) { $("adminHealth").textContent="Brak szczegółów monitorów."; return; }
-    const completed = Number(stats.completed_24h);
-    const pending = Number(stats.due_unique);
+    if (!Array.isArray(stats?.rows)) {
+      $("liveQueue").textContent="Nie udało się pobrać stanu kolejki.";
+      $("scannerDetails").replaceChildren();
+      $("monitorHealth").replaceChildren();
+      return;
+    }
+    const completed = Number(stats.completed_24h ?? NaN);
+    const pending = Number(stats.due_unique ?? NaN);
     const rate = completed / 24;
     const hours = Math.ceil(pending / rate);
     const src = stats.sources || {}, timer=stats.timer || {};
@@ -1177,16 +1218,43 @@
     }
     const issues=Object.entries(failures).map(([k,v])=>esc(k)+": "+v).join(" · ");
     const startDelayed=timer.last_scan_request && !timer.scan_start && Date.now()-Date.parse(timer.last_scan_request)>15*60000;
-    $("adminHealth").innerHTML=`<section class="health-panel"><h3>Stan systemu</h3>
+    const total = stats.rows.reduce((sum,m)=>sum+Number(m.total||0),0);
+    const shared = waiting - pending;
+    const updated = new Date().toLocaleTimeString("pl-PL",{hour:"2-digit",minute:"2-digit"});
+    $("liveQueue").innerHTML=`
+      <div class="admin-heading"><h3>Stan teraz</h3><span>Odczyt: ${updated}</span></div>
+      <div class="radar-metrics live-metrics">
+        <div><span>W kolejce</span><strong>${metric(pending)}</strong><small>unikalne zapytania</small></div>
+        <div><span>Aktywne monitory</span><strong>${stats.rows.length}</strong><small>Kombinacje: ${metric(total)}</small></div>
+        <div><span>Osoby z ofertami</span><strong>${withOffers.size}/${active.size}</strong><small>z aktywnym monitorem</small></div>
+        <div><span>Sprawdzono · 24&nbsp;h</span><strong>${metric(completed)}</strong><small>łącznie z powtórkami</small></div>
+      </div>
+      <p class="queue-note">${metric(waiting)} z ${metric(total)} kombinacji czeka na sprawdzenie. ${shared>0 ?
+        `Po połączeniu powtarzających się tras, dat i klas: ${metric(pending)} zapytań.` :
+        "Jedno zapytanie może obsłużyć kilka monitorów."}</p>`;
+    $("monitorHealth").innerHTML=`
+      <div class="admin-heading"><h3>Aktywne monitory</h3><span>Bez aktualnych ofert: ${empty.length} z ${stats.rows.length}</span></div>
+      ${byAttention.map(m=>{
+        const u=users.find(u=>u.id===m.user_id);
+        const overdue=Date.now()-Date.parse(m.checked||m.created_at)>8*3600000;
+        const pct = m.total ? coveragePercent(m.recent,m.total)+"%" : "—";
+        return `<article class="health-row">
+          <div class="health-owner"><strong>${esc(m.name || "Monitor")}</strong><small>${esc(u?.display_name || u?.email || "Użytkownik")}</small></div>
+          <div class="health-coverage">
+            <div>Pokrycie · 24 h <b>${pct}</b></div>
+            <progress aria-label="Pokrycie w ciągu 24 godzin" value="${Number(m.recent)}" max="${Number(m.total)||1}"></progress>
+            <small>Sprawdzono ${metric(m.recent)} z ${metric(m.total)}</small>
+          </div>
+          ${adminNumbers([["W kolejce",m.due],["Oferty",m.found],["Alerty · 24 h",m.sent],["Błędy odczytu",m.failed]])}
+          <small class="health-note">${!m.total?"Przygotowanie kolejki":!m.found && m.recent<m.total?"Niepełne wyniki":!m.found?"Brak dopasowań":"Aktualne oferty"} ·
+            Bez pierwszego wyniku: ${metric(m.unchecked)} · ${overdue?"Ponad 8 h bez wyniku · ":""}Ostatni wynik: ${dateTimeFmt(m.checked)}</small>
+        </article>`;
+      }).join("")||"Brak aktywnych monitorów"}`;
+    $("scannerDetails").innerHTML=`
       <p class="${late?"scan-health-warning":""}">Zegar Supabase: ${timer.waiting?(late?"brak potwierdzenia z serwera":"oczekiwanie na potwierdzenie"):late?"brak świeżego sygnału":dateTimeFmt(timer.tick)}</p>
       ${timer.last_scan_request?`<p class="${startDelayed?"scan-health-warning":""}">Zapasowy skan zlecono: ${dateTimeFmt(timer.last_scan_request)} · ${timer.scan_start?"start potwierdzony: "+dateTimeFmt(timer.scan_start):startDelayed?"brak potwierdzenia startu":"czeka na start"}${timer.last_http && timer.last_http!==204?" · HTTP "+Number(timer.last_http):""}</p>`:""}
       <div class="radar-metrics">
-        <div><strong>${withOffers.size}/${active.size}</strong>osób z ofertami</div>
         <div><strong>${incomplete}/${stats.rows.length}</strong>monitorów bez pełnego pokrycia w 24 h</div>
-        <div><strong>${Number.isFinite(pending)?pending:waiting}</strong>${Number.isFinite(pending)?"unikalnych zapytań w kolejce":"oczekujących pozycji monitorów"}</div>
-      </div>
-      <div class="radar-metrics">
-        <div><strong>${Number.isFinite(completed)?completed:"—"}</strong>sprawdzonych kombinacji w 24 h</div>
         <div><strong>${Number.isFinite(rate)?rate.toLocaleString("pl-PL",{maximumFractionDigits:2}):"—"}</strong>zapytań na godzinę z przerwami</div>
         <div><strong>${eta}</strong>na obecną kolejkę</div>
       </div>
@@ -1199,20 +1267,7 @@
       <p>Google Flights: ${sourceLabel[src.google]||"brak danych"} · ${dateTimeFmt(src.at)}<br>
       ${src.google_incident_at?`<span class="scan-health-warning">Awaria od ${dateTimeFmt(src.google_incident_at)} · pełne skany po awarii: ${Number(src.google_clean_scans||0)}/2</span><br>`:""}
       Rainbow: ${Date.now()-Date.parse(stats.charters)>43200000?"nieaktualne · ":""}${dateTimeFmt(stats.charters)}<br>RSS: ${feeds||"brak danych"}</p>
-      ${retries?`<p>Powtórki RSS: ${retries}</p>`:""}<h3>Monitory · ostatnie 24 h</h3>
-      <p class="${empty.length?"scan-health-warning":"muted"}">Bez aktualnych ofert: ${empty.length} z ${stats.rows.length}. ${empty.length?"Pokazane na początku listy.":""}</p>
-      ${byAttention.map(m=>{
-        const u=users.find(u=>u.id===m.user_id);
-        const overdue=Date.now()-Date.parse(m.checked||m.created_at)>8*3600000;
-        const pct = m.total ? (100*m.recent/m.total).toLocaleString("pl-PL",{maximumFractionDigits:2})+"%" : "brak kombinacji";
-        return `<div class="health-row"><strong>${esc(u?.display_name || u?.email || "Użytkownik")} · ${esc(m.name)}</strong>
-          ${Number(m.found)===0?`<span class="scan-health-warning">Bez ofert · ${!m.total?"przygotowanie kolejki":m.failed?"błędy odczytu":m.recent<m.total?"niepełne pokrycie":"brak aktualnych dopasowań"}</span>`:""}
-          <span>Pokrycie: ${pct} · ${Number(m.recent)}/${Number(m.total)}</span>
-          <progress aria-label="Pokrycie w ciągu 24 godzin" value="${Number(m.recent)}" max="${Number(m.total)||1}"></progress>
-          <span>W kolejce: ${Number(m.due)} · nigdy niesprawdzone od zmiany filtrów: ${m.unchecked==null?"—":Number(m.unchecked)} · błędy: ${Number(m.failed)}</span>
-          <span>Aktualne oferty: ${Number(m.found)} · wysłane alerty lotnicze: ${Number(m.sent)}</span>
-          <small class="${overdue?"scan-health-warning":""}">${overdue?"Bez skanu ponad 8 h · ":""}Ostatni wynik: ${dateTimeFmt(m.checked)}</small></div>`;
-      }).join("")||"Brak aktywnych monitorów"}</section>`;
+      ${retries?`<p>Powtórki RSS: ${retries}</p>`:""}`;
   }
   let scanHistoryRows = [], pauseTimer, pauseRequest = 0, scanAllowed = false;
   const pendingScans = new Set();
@@ -1255,10 +1310,27 @@
     if (error && /due_count|coverage_percent|column/i.test(error.message || "")) {
       ({ data, error } = await client.from("scan_runs").select("id,started_at,finished_at,query_count,standard_limit,first_limit,blocked,offer_count,status,error").order("started_at", { ascending: false }).limit(8));
     }
-    if (error) { $("scanStatus").textContent = "Brak danych o skanach."; return null; }
-    const rows = data || [], latest = rows[0]; scanHistoryRows = rows;
-    const coverage = row => !row.due_count || row.coverage_percent == null ? "" : ` · pokrycie: ${Number(row.coverage_percent).toLocaleString("pl-PL", { maximumFractionDigits: 2 })}%`;
-    const queue = row => !row.due_count ? "" : ` · pozostało: ${Number(row.deferred_count||0)} · zaplanowano: ${row.selected_count || 0}/${row.due_count || 0} · pozycje kolejki: ${row.due_item_count == null ? "—" : `${row.due_item_count}/${row.total_queue_count || 0}`}`;
+    if (error) {
+      scanHistoryRows = [];
+      $("scanHistory").textContent = $("scanStatus").textContent = "Brak danych o skanach.";
+      return null;
+    }
+    const rows = data || [], latest = rows[0];
+    const changed = !rows.length || JSON.stringify(scanHistoryRows) !== JSON.stringify(rows);
+    scanHistoryRows = rows;
+    function scanCard(row, current) {
+      const known = row.due_count > 0 && row.deferred_count != null;
+      const done = known ? Math.max(0, row.due_count - row.deferred_count) : null;
+      const percent = known && row.coverage_percent != null
+        ? Number(row.coverage_percent).toLocaleString("pl-PL",{maximumFractionDigits:2})+"%" : "—";
+      return `<div class="scan-heading"><h3>${current?"Ostatni skan":dateTimeFmt(row.started_at)}</h3>
+        <span class="status-${scanStatusClass(row.status)}">${esc(scanStatusLabel(row.status))}</span>
+        ${current?`<time>${dateTimeFmt(row.started_at)}</time>`:""}</div>
+        ${adminNumbers([["Plan",row.selected_count],["Próby",row.query_count],["Sprawdzono",done],["Oferty",row.offer_count]])}
+        ${!current && known ? `<p>Na początku: ${metric(row.due_count)} zapytań · pozostało: ${metric(row.deferred_count)} · pokrycie: ${percent}</p>
+          ${row.total_queue_count>0?`<small>Kombinacje przed połączeniem duplikatów: ${metric(row.due_item_count)} z ${metric(row.total_queue_count)}.</small>`:""}`:""}
+        ${scanErrorDetails(row.error)}`;
+    }
     const lastScanTime = latest ? new Date(latest.finished_at || latest.started_at || 0).getTime() : 0;
     const age = (Date.now()-lastScanTime)/60000;
     const warning = latest?.status === "blocked" && scanAllowed ? "Przerwa minęła. Można wznowić skan." :
@@ -1268,8 +1340,10 @@
       age > 480 ? "Od ponad 8 godzin nie zakończono skanu." :
       latest?.deferred_count > 0 && age > 95 ? "Od ponad 95 minut nie wznowiono zaległej kolejki." : "";
     const healthWarning = warning ? `<div class="scan-health-warning">⚠️ ${warning}</div>` : "";
-    $("scanStatus").innerHTML = latest ? `<strong>Ostatni skan: ${esc(scanStatusLabel(latest.status))}</strong> · ${esc(dateTimeFmt(latest.started_at))} · zapytań: ${latest.query_count || 0} · ofert: ${latest.offer_count || 0}${queue(latest)}${coverage(latest)}${scanErrorDetails(latest.error)}${healthWarning}` : "Brak uruchomionych skanów.";
-    $("scanHistory").innerHTML = rows.length ? `<h3>Historia skanów</h3>${rows.map(row => `<div class="scan-row"><span class="status-${scanStatusClass(row.status)}">${esc(scanStatusLabel(row.status))}</span><span>${esc(dateTimeFmt(row.started_at))}</span><span>${row.query_count || 0} zapytań · ${row.offer_count || 0} ofert${queue(row)}${coverage(row)}</span>${scanErrorDetails(row.error)}</div>`).join("")}` : "";
+    $("scanStatus").innerHTML = latest ? scanCard(latest,true) + healthWarning : "Brak uruchomionych skanów.";
+    if (changed) $("scanHistory").innerHTML = rows.length ? `<h3>Historia skanów</h3>
+      <p class="muted">Liczby dotyczą chwili wykonania skanu, nie obecnej kolejki. Próby obejmują również nieudane odczyty.</p>
+      ${rows.map(row=>`<article class="scan-row">${scanCard(row,false)}</article>`).join("")}` : "Brak uruchomionych skanów.";
     return latest;
   }
   async function requestImmediateScan(fullQueueScan = false,failedOnly = false) {

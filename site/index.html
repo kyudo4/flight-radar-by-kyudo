@@ -10,7 +10,7 @@
   <link rel="icon" href="radar.svg">
   <link rel="apple-touch-icon" href="icon-192.png">
   <title>Flight Radar by Kyudo</title>
-  <link rel="stylesheet" href="styles.css?v=20261220-2">
+  <link rel="stylesheet" href="styles.css?v=20261220-3">
 </head>
 <body>
   <header class="topbar">
@@ -92,7 +92,43 @@
           </details>
         </section>
       </section>
-      <section id="adminView" class="hidden"><section id="adminPanel" class="panel admin"><div class="section-heading"><div><h2>Panel Admina</h2></div><span id="seatCount" class="pill"></span></div><div class="admin-actions"><button id="inviteButton" class="secondary">Utwórz zaproszenie</button><button id="scanDueButton" disabled class="secondary">Uruchom zaległe skany</button><button id="scanErrorsButton" disabled class="secondary">Ponów tylko błędy</button><button id="scanFullButton" disabled class="primary">Skanuj z większym limitem</button><span id="inviteOutput" class="message"></span><span id="scanNowMessage" class="message"></span></div><p id="scanPause" role="status" class="scan-health-warning hidden"></p><p id="scanUpgrade" class="scan-health-warning hidden">Tryby „zaległe” i „tylko błędy” czekają na aktualizację serwera. Dostępny jest pełny skan.</p><div id="deliverySummary" class="admin-delivery-summary muted"></div><div id="scanStatus" class="scan-status"></div><p class="muted">Skan zaległych pozycji sprawdza trasy, na które już pora. Pełny skan ma większy limit (1000 zapytań standardowych i 200 w First). To limit na przebieg, nie gwarancja sprawdzenia całej kolejki.</p><p class="muted">„Zawieś” blokuje dostęp bez kasowania danych. „Usuń” kasuje konto, monitory i alerty oraz zwalnia miejsce.</p><div id="pilotReport"></div><div id="adminHealth"></div><div id="scanHistory" class="scan-history"></div><div id="userList" class="user-list"></div></section></section>
+      <section id="adminView" class="hidden">
+        <section id="adminPanel" class="panel admin">
+          <div class="section-heading">
+            <h2>Panel Admina</h2><button id="refreshAdmin" class="link-button" type="button">Odśwież</button>
+          </div>
+          <nav class="admin-nav" aria-label="Sekcje administratora">
+            <button type="button" aria-controls="adminOverview" aria-pressed="true">Przegląd</button>
+            <button type="button" aria-controls="scanHistory" aria-pressed="false">Historia</button>
+            <button type="button" aria-controls="adminPeople" aria-pressed="false">Konta</button>
+            <button type="button" aria-controls="adminSources" aria-pressed="false">Źródła</button>
+          </nav>
+          <section id="adminOverview">
+            <div id="adminHealth" class="health-panel">
+              <div id="liveQueue"></div>
+              <p id="scanPause" role="status" class="scan-health-warning hidden"></p>
+              <div id="scanStatus" class="scan-status"></div>
+              <div class="admin-actions"><button id="scanDueButton" disabled class="secondary">Uruchom zaległe skany</button><button id="scanErrorsButton" disabled class="secondary">Ponów tylko błędy</button><button id="scanFullButton" disabled class="primary">Skanuj z większym limitem</button></div>
+              <span id="scanNowMessage" class="message" role="status"></span>
+              <p id="scanUpgrade" class="scan-health-warning hidden">Tryby „zaległe” i „tylko błędy” czekają na aktualizację serwera.</p>
+              <details class="admin-details"><summary>Jak działają tryby skanowania?</summary>
+                <p>Skan zaległych pozycji sprawdza trasy, na które już pora. „Ponów tylko błędy” wybiera nieudane odczyty. Większy limit to do 1000 zapytań standardowych i 200 w First na przebieg. Po awarii limity są niższe.</p>
+              </details>
+              <div id="monitorHealth"></div>
+              <div id="deliverySummary" class="admin-delivery-summary"></div>
+              <details class="admin-details"><summary>Tempo i diagnostyka skanera</summary><div id="scannerDetails"></div></details>
+            </div>
+          </section>
+          <section id="scanHistory" class="scan-history hidden"></section>
+          <section id="adminPeople" class="hidden">
+            <div class="section-heading"><span id="seatCount" class="pill"></span><button id="inviteButton" class="secondary">Utwórz zaproszenie</button></div>
+            <div id="inviteOutput" class="message"></div>
+            <p class="muted">Zawieszenie wyłącza dostęp i skanowanie, ale zachowuje dane. Usunięcie konta kasuje też monitory i alerty.</p>
+            <div id="userList" class="user-list"></div>
+          </section>
+          <section id="adminSources" class="hidden"><div id="pilotReport"></div></section>
+        </section>
+      </section>
     </section>
   </main>
 
@@ -111,6 +147,6 @@
     </div>
     <div id="estimateDetail"></div>
   </div><fieldset class="cabin-options"><legend>Klasa (wybierz jedną lub więcej)</legend><label class="choice"><input type="checkbox" name="monitorCabin" value="BUSINESS"> Business</label><label class="choice"><input type="checkbox" name="monitorCabin" value="FIRST"> First</label><label class="choice"><input type="checkbox" name="monitorCabin" value="PREMIUM_ECONOMY"> Premium Economy</label><label class="choice"><input type="checkbox" name="monitorCabin" value="ECONOMY"> Economy</label></fieldset><label>Budżet PLN<input id="monitorBudget" type="number" min="1" required></label><label>Maks. czas (h)<input id="monitorDuration" type="number" min="1" placeholder="Bez limitu"></label><label>Maks. przesiadek<input id="monitorStops" type="number" min="0" max="9" step="1" required></label><label>Preferowane linie<input id="monitorPreferredAirlines" placeholder="np. Qatar Airways, ANA"></label><label>Wykluczone linie<input id="monitorExcludedAirlines" placeholder="np. Ryanair, Wizz Air"></label></div><label class="check"><input id="monitorDirectOnly" type="checkbox"> Tylko loty bezpośrednie</label><div class="rules-card"><h3>Telegram — osobne zasady</h3><div class="form-grid"><label>Ponowne powiadomienie po spadku ceny o (%)<input id="telegramDrop" type="number" min="1" max="50" required aria-describedby="telegramDropHint"><small id="telegramDropHint" class="field-help">Np. 10 oznacza, że cena musi spaść o co najmniej 10%, aby wysłać ten sam alert ponownie.</small></label></div></div><div class="dialog-actions"><button type="button" class="secondary" id="cancelDialog">Anuluj</button><button class="primary">Zapisz monitoring</button></div><p id="formMessage" role="alert" class="message"></p></form></dialog>
-  <script src="config.js?v=20261212-8"></script><script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.110.9" integrity="sha384-XtYxyIfxexJVTROWK0+c5T8tJ2ItsVLcdgR5nJIoo6WzQqaBZoTPGgbS7XvkRNBZ" crossorigin="anonymous"></script><script src="https://oauth.telegram.org/js/telegram-login.js?3"></script><script src="charters.js?v=20261212-6"></script><script src="app.js?v=20261220-2"></script>
+  <script src="config.js?v=20261212-8"></script><script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.110.9" integrity="sha384-XtYxyIfxexJVTROWK0+c5T8tJ2ItsVLcdgR5nJIoo6WzQqaBZoTPGgbS7XvkRNBZ" crossorigin="anonymous"></script><script src="https://oauth.telegram.org/js/telegram-login.js?3"></script><script src="charters.js?v=20261212-6"></script><script src="app.js?v=20261220-3"></script>
 </body>
 </html>

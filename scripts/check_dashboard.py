@@ -36,6 +36,9 @@ window.supabase={createClient(){return {
       {destination:"GDN",checked_at:"2026-12-11T10:00:00Z",examples:[{...arriving,price:98,destination:"GDN"}]}];
     data.monitors.push({id:"round",name:"Maroko w obie strony",status:"active",filters:{...data.monitors[0].filters,
       destinations:["AGA"],trip_type:"round_trip",return_from:"2026-12-18",return_to:"2026-12-18"}});
+    if(window.mockAdminData) data.scan_runs=[{id:1,started_at:new Date().toISOString(),status:"partial",
+      due_count:2515,selected_count:5,query_count:1,deferred_count:2515,offer_count:0,
+      due_item_count:2515,total_queue_count:2516,coverage_percent:0,error:"WAW-BKK-"+ "x".repeat(120)}];
     const q={select(){return q},eq(k,v){
       if(table==="monitor_charters" && k==="monitor_id" && v==="round")
         data.monitor_charters={checked_at:"2026-12-12T10:00:00Z",items:[{kind:"round_trip",price:598,return_leg:arriving,
@@ -58,7 +61,7 @@ window.supabase={createClient(){return {
       : [{cabin:"economy",report:{matched:1,budget:4},priority:true}]};
     if(name==="radar_delivery") return {data:[{match_id:"match",state:"sent",price:1300,delivered:"2026-12-12T10:00:00Z"}]};
     if(name==="radar_recheck" && p.p_match==="match") return {data:"queued"};
-    if(name==="radar_admin") return {data:{due_unique:30,completed_24h:48,rows:[{user_id:"owner",found:1,total:8,recent:5,due:3,unchecked:2,failed:1,sent:2}],
+    if(name==="radar_admin") return {data:{due_unique:3,completed_24h:48,rows:[{user_id:"owner",found:1,total:8,recent:5,due:3,unchecked:2,failed:1,sent:2}],
         sources:{first_checks:3,refreshes:2,shared_savings:1,...window.sourceState},
         timer:{tick:"2026-12-12T12:00:00Z",last_scan_request:"2026-12-12T11:50:00Z",scan_start:"2026-12-12T11:51:00Z"}}};
     if(name==="radar_overview")return {data:[{monitor_id:"m",offers:1,cheapest:1300,calendar:[{day:"2027-01-30",best:1300}]}]};
@@ -81,7 +84,7 @@ def run():
             b = p.chromium.launch(channel="chrome", headless=True)
         except Exception:
             b = p.chromium.launch(headless=True)
-        for width in (360, 412, 1280):
+        for width in (320, 360, 412, 1280):
             page = b.new_page(viewport={"width":width,"height":800}, has_touch=width < 760)
             page.clock.set_fixed_time(datetime(2026,12,12,12,tzinfo=timezone.utc))
             errors=[]
@@ -232,9 +235,13 @@ def run():
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             assert not errors, errors
             page.close()
-        for enabled in (False, True):
-            page = b.new_page(viewport={"width":412,"height":800})
-            page.add_init_script("window.testAdmin=true;window.testSelective="+str(enabled).lower())
+        for width, enabled in ((320, False), (412, True), (1280, True)):
+            page = b.new_page(viewport={"width":width,"height":800}, has_touch=width<760)
+            page.add_init_script("window.testAdmin=true;window.mockAdminData=true;window.testSelective="+str(enabled).lower())
+            if width == 412:
+                page.add_init_script("localStorage.setItem('afr-theme','dark')")
+            errors=[]
+            page.on("pageerror", lambda err: errors.append(str(err)))
             page.route("**/*",serve)
             requests = []
             def intercept_scan(route):
@@ -246,7 +253,18 @@ def run():
             expect(page.locator("#adminHealth")).to_contain_text("start potwierdzony")
             expect(page.locator("#adminHealth")).to_contain_text("pierwsze sprawdzenia: 3 · odświeżenia: 2")
             expect(page.locator(".radar-metrics").first).to_contain_text("1/1")
-            expect(page.locator(".radar-metrics").last).to_contain_text("ok. 15 godz.")
+            expect(page.locator("#scannerDetails")).to_contain_text("ok. 2 godz.")
+            expect(page.locator("#liveQueue strong")).to_have_text(["3","1","1/1","48"])
+            expect(page.locator("#scanStatus dd")).to_have_text(["5","1","0","0"])
+            for panel in ("scanHistory","adminPeople","adminSources","adminOverview"):
+                tab = page.locator(f'.admin-nav [aria-controls="{panel}"]')
+                tab.tap() if width<760 else tab.click()
+                expect(tab).to_have_attribute("aria-pressed","true")
+                expect(page.locator("#"+panel)).to_be_visible()
+                if panel == "scanHistory":
+                    expect(page.locator("#scanHistory")).to_contain_text("2515")
+                    page.locator("#scanHistory summary").first.click()
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), (panel,width)
             expect(page.locator("#adminHealth")).to_contain_text("orientacyjnie do")
             expect(page.locator("#pilotReport")).to_contain_text("SerpApi: działa")
             expect(page.locator("#pilotReport")).to_contain_text("błędy zapisu dopasowań: 1")
@@ -280,9 +298,10 @@ def run():
             for button in ("scanDueButton","scanErrorsButton","scanFullButton"):
                 expect(page.locator("#"+button)).to_be_disabled()
             assert not requests
+            assert not errors, errors
             page.close()
         b.close()
-    print("Dashboard: 360/412px + desktop, airport picker, class count, filters and return tickets OK")
+    print("Dashboard: 320/360/412px + desktop, filters, offers, admin navigation and scan metrics OK")
 
 if __name__ == "__main__":
     run()

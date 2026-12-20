@@ -661,6 +661,39 @@ do $$ begin
   end if;
 end $$;
 
+\ir ../supabase/migrations/20261220000200_active_queue_metrics.sql
+
+-- Only current active monitors contribute to live and snapshot statistics.
+-- Two people sharing a search need one query, but two queue records.
+begin;
+update public.monitors set status='paused';
+create or replace function auth.uid() returns uuid language sql stable as $$
+  select 'd1000000-0000-0000-0000-000000000001'::uuid
+$$;
+insert into public.profiles(id,status,role) values(auth.uid(),'active','admin');
+do $$
+declare u uuid; m uuid; stats jsonb; summary jsonb;
+begin
+  for i in 1..5 loop
+    u:=gen_random_uuid(); m:=gen_random_uuid();
+    insert into public.profiles(id,status) values(u,case when i=3 then 'suspended' else 'active' end);
+    insert into public.monitors(id,user_id,status,expires_at,queue_generation) values(
+      m,u,case when i=4 then 'paused' else 'active' end,
+      case when i=5 then current_date-1 else current_date+3 end,1);
+    insert into public.monitor_scan_items(monitor_id,origin,destination,travel_date,cabin,queue_generation,next_scan_at)
+      values(m,'WAW','BKK',current_date+1,'economy',1,now()),
+            (m,'WAW','HKT',current_date+1,'economy',0,now()),
+            (m,'WAW','BKK',current_date+2,'economy',1,now()+interval '1 hour');
+  end loop;
+  stats:=public.radar_admin(); summary:=public.scan_queue_summary();
+  if jsonb_array_length(stats->'rows') is distinct from 2 or (stats->>'due_unique')::int is distinct from 1
+    or (select sum((j->>'due')::int) from jsonb_array_elements(stats->'rows') j) is distinct from 2
+    or summary is distinct from '{"due_item_count":2,"total_queue_count":4}'::jsonb then
+    raise exception 'admin count mismatch: % / %',stats,summary;
+  end if;
+end $$;
+rollback;
+
 -- A suspended account may still own an active monitor. Upgrading must not
 -- erase its filters or let a subsequent status-only change bypass the cap.
 \ir ../supabase/migrations/20260803000300_valid_round_trip_pair_limit.sql
